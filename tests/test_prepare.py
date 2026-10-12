@@ -80,7 +80,7 @@ class TestDefaultPrepare:
         sim = project.runs / "sim"
         prep(sim, moccaini={"n": 7, "fracb": 0.5})
         ini = (sim / "mocca.ini").read_text()
-        assert "n = 7\n" in ini and "fracb = 0.5\n" in ini
+        assert "n = 7  # trailing comment\n" in ini and "fracb = 0.5\n" in ini
         assert "# fracb = 0.1\n" in ini and "# comment about n\n" in ini
 
     def test_moccaini_unknown_key(self, project):
@@ -91,6 +91,19 @@ class TestDefaultPrepare:
         (project.src / "mocca-default-2pop.ini").write_text("# only = 1\n")
         with pytest.raises(moccarun.MoccaError):
             prep(project.runs / "sim", moccaini={"only": 2})
+
+    def test_moccaini_normalizes_spacing_and_keeps_comment(self, project):
+        sim = project.runs / "sim"
+        prep(sim, moccaini={"n": "2000,500"})
+        assert "n = 2000, 500  # trailing comment\n" in (sim / "mocca.ini").read_text()
+
+    def test_moccaini_no_changes_logged(self, project, log):
+        sim = project.runs / "sim"
+        prep(sim, moccaini={"n": 7})
+        log.clear()
+        prep(sim, moccaini={"n": 7})
+        assert has(log, "INFO", "no changes")
+        assert "n = 7  # trailing comment\n" in (sim / "mocca.ini").read_text()
 
 
 class TestExistingConfigs:
@@ -116,7 +129,7 @@ class TestExistingConfigs:
         prep(sim)
         prep(sim, moccaini={"n": 3}, partition="short")
         ini = (sim / "mocca.ini").read_text()
-        assert "n = 3\n" in ini and "runmaxcpu = 1944\n" in ini
+        assert "n = 3  # trailing comment\n" in ini and "runmaxcpu = 1944\n" in ini
 
 
 class TestFrom:
@@ -144,6 +157,28 @@ class TestFrom:
         sim = project.runs / "sim"
         prep(sim, ref_dir=ref)
         assert (sim / "mocca").read_text() == "binary"  # from mocca/src
+
+    def test_moccaini_applied_after_from(self, project, ref):
+        sim = project.runs / "sim"
+        prep(sim, ref_dir=ref, moccaini={"n": 7})
+        assert (sim / "mocca.ini").read_text() == "[A]\nn = 7\n"
+
+    def test_clean_runs_after_from_copy(self, project, ref):
+        sim = project.runs / "sim"
+        prep(sim, ref_dir=ref, clean="all")
+        assert (sim / "mocca.ini").read_text() == "[A]\nn = 5\n"  # kept
+        assert "#SBATCH -J sim\n./mocca > zzz\n" in (sim / "mocca.slurm").read_text()  # job name reset to dir name
+        assert not (sim / "binary_nbody.dat").exists()  # from ref, then removed by clean
+        assert not (sim / "single_nbody.dat").exists()
+        assert (sim / "mocca").read_text() == "binary"  # binary copied after clean
+
+    def test_clean_removes_stale_outputs_after_copy(self, project, ref):
+        sim = project.runs / "sim"
+        sim.mkdir(parents=True)
+        (sim / "zzz").write_text("out")
+        prep(sim, ref_dir=ref, clean="outputs")
+        assert not (sim / "zzz").exists()
+        assert (sim / "binary_nbody.dat").read_text() == "b"  # outputs mode keeps data files
 
     def test_keep_binary_with_from_copies_no_binary(self, project, ref):
         sim = project.runs / "sim"

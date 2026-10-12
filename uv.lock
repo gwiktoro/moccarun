@@ -44,7 +44,7 @@ wheels = [
 
 [[package]]
 name = "moccarun"
-version = "2610080949"
+version = "2610081448"
 source = { virtual = "." }
 dependencies = [
     { name = "loguru" },

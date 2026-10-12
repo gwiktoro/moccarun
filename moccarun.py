@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-__VERSION__ = "2610081448"
+__VERSION__ = "2610121527"
 
 import getpass
 import json
@@ -293,6 +293,83 @@ def resolve_mocca_binary(binary: Path) -> Path:
     return binary
 
 
+def format_ini_value(value):
+    """normalize a value for mocca.ini: one space after each comma"""
+    return ", ".join(part.strip() for part in str(value).split(","))
+
+
+def _strip_jsonc_comments(text):
+    """remove // and /* */ comments outside strings (JSONC)"""
+    out, i, n = [], 0, len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+            elif c == '"':
+                in_str = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+        elif c == "/" and text[i + 1 : i + 2] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == "/" and text[i + 1 : i + 2] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def parse_moccaini(text):
+    """--moccaini value: a JSON object or key=value;key2=value2 (values are strings)"""
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            try:
+                parsed = json.loads(_strip_jsonc_comments(stripped))
+            except json.JSONDecodeError as e:
+                raise ValueError(f"not a valid JSON object: {e}") from e
+        if not isinstance(parsed, dict):
+            raise ValueError('JSON must be an object like {"n": 7}')
+        return parsed
+    if "=" in stripped:
+        result = {}
+        for part in stripped.split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            k, sep, v = part.partition("=")
+            if not sep or not k.strip():
+                raise ValueError(f"expected key=value, got: {part!r}")
+            result[k.strip()] = v.strip()
+        return result
+    raise ValueError(f"not a JSON object or key=value list: {stripped[:50]!r}")
+
+
+def moccaini_arg(arg):
+    """argparse type for --moccaini: JSON, @file.json[.c] or key=value;..."""
+    if not arg.startswith("@"):
+        return parse_moccaini(arg)
+    try:
+        text = Path(arg[1:]).read_text()
+    except OSError as e:
+        raise ValueError(f"cannot read {arg[1:]}: {e}") from e
+    return parse_moccaini(text)
+
+
 def set_moccaini(path, **kwargs):
     """make changes to mocca.ini file, keeping all comments
 
@@ -307,12 +384,28 @@ def set_moccaini(path, **kwargs):
     path = fix_path(path)
     text = path.read_text()
 
+    changed, already = [], 0
     for k, v in kwargs.items():
-        pattern = re.compile(rf"^{re.escape(k)}[ \t]*=[ \t]*[^#\s].*$", re.M)
+        pattern = re.compile(
+            rf"^(?P<pre>{re.escape(k)}[ \t]*=[ \t]*)(?P<val>[^#\s][^#]*?)"
+            r"(?P<comment>[ \t]*#.*)?[ \t]*$",
+            re.M,
+        )
         if (m := pattern.search(text)) is None:
             raise MoccaError(f"key not found in {path}: {k}")
-        logger.info(f"mocca.ini: {m.group()} -> {k} = {v}")
-        text = pattern.sub(lambda _: f"{k} = {v}", text)
+        old, new = m.group("val").strip(), format_ini_value(v)
+        logger.debug(f"mocca.ini: {k} = {old} -> {new}")
+        if format_ini_value(old) == new:
+            already += 1
+            continue
+        changed.append(f"{k} = {old} -> {new}")
+        comment = m.group("comment")
+        line = f"{k} = {new}  {comment.strip()}" if comment else f"{k} = {new}"
+        text = text[: m.start()] + line + text[m.end() :]
+    if changed:
+        logger.info(f"mocca.ini: {', '.join(changed)}")
+    elif already:
+        logger.info("mocca.ini: no changes")
 
     path.write_text(text)
 
@@ -469,12 +562,14 @@ def moccarun(
     no_slurm=False,
     escape_bin_restart=False,
     job_name=None,
+    clean=None,
 ):
     """Prepare a simulation directory and, only if `run_sim`, start it.
 
-    Preparation: mocca.ini and mocca.slurm (see prepare_inputs), the mocca binary
-    (from `mocca_binary` or MOCCA's src/; skipped with `keep_mocca_binary`), then updates of
-    mocca.ini (`moccaini`, `partition`) and mocca.slurm (`job_name`, `mail_user`).
+    Preparation: mocca.ini and mocca.slurm (see prepare_inputs), `clean` (only what
+    is left after the copy), the mocca binary (from `mocca_binary` or MOCCA's src/;
+    skipped with `keep_mocca_binary`), then updates of mocca.ini (`moccaini`,
+    `partition`) and mocca.slurm (`job_name`, `mail_user`).
     Nothing is submitted to SLURM or executed unless `run_sim` is set.
     """
     path = fix_path(path)
@@ -490,6 +585,9 @@ def moccarun(
         return src
 
     prepare_inputs(path, ref_dir, get_src)
+
+    if clean is not None:
+        clean_dir(path, keep=CLEAN_MODES[clean])
 
     if keep_mocca_binary:
         if (path / "mocca").is_file():
@@ -676,9 +774,10 @@ VERSION: {__VERSION__}
     # MOCCAINIT
     parser.add_argument(
         "--moccaini",
-        type=json.loads,
+        type=moccaini_arg,
         default=None,
-        help="arguments to change in mocca.ini (JSON)",
+        help="changes in mocca.ini: JSON object, @file.json|.jsonc or key=value;... "
+        "(applied to the copied/--from file, before --grid values)",
     )
 
     # GRID
@@ -874,11 +973,6 @@ def execute_simulations(args) -> int:
     for i, (path, changes) in enumerate(targets):
         logger.info(f"== {fix_path(path)}")
         try:
-            if args.clean is not None:
-                if path.is_dir():
-                    clean_dir(path, keep=CLEAN_MODES[args.clean])
-                else:
-                    logger.info(f"--clean: {path} does not exist yet, nothing to clean")
             job_name = args.run_sim if isinstance(args.run_sim, str) else None
             if job_name is not None:
                 try:
@@ -899,6 +993,7 @@ def execute_simulations(args) -> int:
                 no_slurm=args.no_slurm,
                 escape_bin_restart=args.escape_bin_restart,
                 job_name=job_name,
+                clean=args.clean,
             )
         except (MoccaError, OSError) as e:
             logger.error(f"{path}: {e}")

@@ -16,6 +16,38 @@ class TestParseArgs:
         args = parse_args(["--moccaini", '{"n": 100}', "."])
         assert args.moccaini == {"n": 100}
 
+
+class TestMoccainiArg:
+    def test_simple_format(self):
+        args = parse_args(["--moccaini", "n=7;fracb=0.5", "."])
+        assert args.moccaini == {"n": "7", "fracb": "0.5"}
+
+    def test_simple_format_values_with_commas_and_spaces(self):
+        args = parse_args(["--moccaini", "name=hello world;n=1000, 500", "."])
+        assert args.moccaini == {"name": "hello world", "n": "1000, 500"}
+
+    def test_simple_format_list_value_stays_a_string(self):
+        assert parse_args(["--moccaini", "w0=[1,2]", "."]).moccaini == {"w0": "[1,2]"}
+
+    def test_from_json_file(self, tmp_path):
+        f = tmp_path / "params.json"
+        f.write_text('{"n": 7}')
+        assert parse_args(["--moccaini", f"@{f}", "."]).moccaini == {"n": 7}
+
+    def test_from_jsonc_file(self, tmp_path):
+        f = tmp_path / "params.jsonc"
+        f.write_text('{\n  // comment\n  "n": 7 /* block */\n}\n')
+        assert parse_args(["--moccaini", f"@{f}", "."]).moccaini == {"n": 7}
+
+    def test_bad_values_rejected(self):
+        for bad in ("garbage", "[1,2]", "noequals", '{"n": 7'):
+            with pytest.raises(SystemExit):
+                parse_args(["--moccaini", bad, "."])
+
+    def test_missing_file_rejected(self):
+        with pytest.raises(SystemExit):
+            parse_args(["--moccaini", "@/nonexistent", "."])
+
     @pytest.mark.parametrize("partition", ["short", "long", "bigmem"])
     def test_partition(self, partition):
         assert parse_args(["--partition", partition, "."]).partition == partition
@@ -154,7 +186,7 @@ class TestSrunArg:
 
 
 class TestMainChaining:
-    """main() chains: compile once -> per path: clean -> prepare/run."""
+    """main() chains: compile once -> per path: prepare (clean inside, after the input copy) -> run."""
 
     @staticmethod
     def _run(argv, monkeypatch):
@@ -167,9 +199,9 @@ class TestMainChaining:
         assert moccarun.main(argv) == 0
         return order
 
-    def test_make_clean_run_order(self, tmp_path, monkeypatch):
+    def test_clean_inside_prepare_not_a_separate_step(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path), "--make", "--clean", "--run"], monkeypatch) == [
-            "make", "clean", "run"
+            "make", "run"
         ]
 
     def test_default_only_prepares(self, tmp_path, monkeypatch):
@@ -178,8 +210,8 @@ class TestMainChaining:
     def test_make_then_run(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path), "--make"], monkeypatch) == ["make", "run"]
 
-    def test_clean_then_run(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path), "--clean", "all"], monkeypatch) == ["clean", "run"]
+    def test_clean_with_run(self, tmp_path, monkeypatch):
+        assert self._run([str(tmp_path), "--clean", "all"], monkeypatch) == ["run"]
 
     def test_clean_skips_missing_dir(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path / "new"), "--clean"], monkeypatch) == ["run"]
@@ -202,6 +234,17 @@ class TestMainChaining:
     def test_grid_needs_single_path(self, tmp_path, monkeypatch):
         monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: "me@example.org")
         assert moccarun.main(["a", "b", "--grid", "{}"]) == 1
+
+    def test_grid_overrides_moccaini(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: "me@example.org")
+        monkeypatch.setattr(moccarun, "moccarun", lambda path, *a, **k: calls.append((path.name, k["moccaini"])))
+        argv = [str(tmp_path), "--grid", '{"n": [1, 2]}', "--moccaini", '{"n": 99, "fracb": 0.5}']
+        assert moccarun.main(argv) == 0
+        assert calls == [
+            ("n=1", {"fracb": 0.5, "n": 1}),
+            ("n=2", {"fracb": 0.5, "n": 2}),
+        ]
 
     def test_error_returns_nonzero(self, tmp_path, monkeypatch):
         def fail(*a, **k):

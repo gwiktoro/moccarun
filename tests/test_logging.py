@@ -49,7 +49,7 @@ class TestPrepareIsReported:
             "using MOCCA src",
             "creating",  # configs
             "copying binary",
-            "n = 7",
+            "n = 1000, 500 -> 7",
             "runmaxcpu",
             "#SBATCH -J sim",
             "--mail-user",
@@ -57,6 +57,12 @@ class TestPrepareIsReported:
             "not started",
         ):
             assert has(log, "INFO", text), (text, log)
+
+    def test_no_changes_reported(self, project, log):
+        prep(project.runs / "sim", moccaini={"n": 7})
+        log.clear()
+        prep(project.runs / "sim", moccaini={"n": 7})
+        assert has(log, "INFO", "no changes")
 
     def test_existing_configs_kept_visibly(self, project, log):
         prep(project.runs / "sim")
@@ -186,10 +192,11 @@ class TestMainReportsEverything:
         self._main([str(tmp_path / "a"), "--run"], monkeypatch)
         assert has(log, "INFO", "1/1 simulation(s) started")
 
-    def test_clean_of_missing_dir_reported(self, tmp_path, monkeypatch, log):
-        monkeypatch.setattr(moccarun, "moccarun", lambda *a, **k: None)
-        self._main([str(tmp_path / "new"), "--clean"], monkeypatch)
-        assert has(log, "INFO", "nothing to clean")
+    def test_clean_of_missing_dir_reported(self, project, monkeypatch, log):
+        monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: "me@example.org")
+        assert moccarun.main([str(project.runs / "new"), "--clean"]) == 0
+        assert has(log, "WARNING", "cleaning")  # dir is created, then cleaned
+        assert (project.runs / "new" / "mocca.ini").is_file()
 
     def test_bad_grid_json_is_an_error_not_a_traceback(self, tmp_path, monkeypatch, log):
         assert self._main([str(tmp_path), "--grid", "{not json"], monkeypatch) == 1
