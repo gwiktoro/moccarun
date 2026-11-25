@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 
-__VERSION__ = "2610121527"
+__VERSION__ = "2611250707"
 
 import getpass
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -69,7 +70,7 @@ PARAMS_H_SIZES = {"small": (2200000, 2200000, 400), "large": (5200000, 5200000, 
 SOURCE_SUFFIXES = {".f", ".f90", ".f95", ".f03", ".f08", ".h"}
 
 # argparse dest -> option name, for the dests argparse renames
-OPTION_NAMES = {"ref_dir": "from", "run_sim": "run", "keep_mocca_binary": "keep-mocca-binary"}
+OPTION_NAMES = {"ref_dir": "from", "keep_mocca_binary": "keep-mocca-binary"}
 
 # options --srun (an interactive shell) refuses to be combined with
 SRUN_EXCLUSIVE = (
@@ -85,11 +86,38 @@ SRUN_EXCLUSIVE = (
     "partition",
     "user_email",
     "no_slurm",
-    "run_sim",
+    "submit",
     "wait",
     "escape_bin_restart",
     "squeue",
 )
+
+# options that cannot appear in the --submit tail (they must come before it)
+SUBMIT_MRUN_ONLY = {
+    "--squeue",
+    "--srun",
+    "--make",
+    "--clean",
+    "--from",
+    "--moccaini",
+    "--grid",
+    "--grep",
+    "--mocca-src",
+    "--mocca-binary",
+    "--keep-mocca-binary",
+    "--no-slurm",
+    "--user-email",
+    "--escape-bin-restart",
+    "--logLevel",
+    "--submit",
+    "--run",
+    "--sbatch",
+}
+# mrun/command-line-only options in the --submit tail: give a "put it before" hint
+SUBMIT_HINT_ONLY = {"--wait", "--help", "--version"}
+
+# --submit values that are job-name templates ({f} and {d} are expanded)
+JOB_NAME_KEYS = {"-J", "--job-name"}
 
 # options ignored when --squeue is all that is asked for (no simulation to prepare)
 SQUEUE_IGNORED = (
@@ -370,6 +398,39 @@ def moccaini_arg(arg):
     return parse_moccaini(text)
 
 
+def _warn_tcomp(ini_path, partition):
+    """tcomp below the effective CPU limit: MOCCA would stop before the partition is used up
+
+    Warns only when `partition` is given and the ini has a `tcomp` line; the limit is
+    `runmaxcpu` (from the final ini, 0 if unset) or the partition's max time when 0
+    """
+    if partition is None:
+        return
+    text = ini_path.read_text()
+    values = {}
+    for key in ("tcomp", "runmaxcpu"):
+        m = re.search(rf"^{key}[ \t]*=[ \t]*([^#\s][^#]*?)[ \t]*(#.*)?$", text, re.M)
+        if m is None:
+            continue
+        try:
+            values[key] = float(m.group(1).strip())
+        except ValueError:
+            pass
+    tcomp = values.get("tcomp")
+    if tcomp is None:
+        return
+    limit = PARTITIONS[partition][2] * 60
+    runmaxcpu = values.get("runmaxcpu", 0.0)
+    if runmaxcpu > 0:
+        limit = min(runmaxcpu, limit)
+    if tcomp < limit:
+        what = "runmaxcpu" if runmaxcpu > 0 else "partition limit"
+        logger.warning(
+            f"{ini_path}: tcomp = {tcomp:g} min is below the {what} ({limit:g} min): "
+            "MOCCA will stop before the partition time is used up"
+        )
+
+
 def set_moccaini(path, **kwargs):
     """make changes to mocca.ini file, keeping all comments
 
@@ -410,8 +471,30 @@ def set_moccaini(path, **kwargs):
     path.write_text(text)
 
 
+def sbatch_line_pattern(key):
+    """regex matching an existing #SBATCH line for `key` (commented lines included)"""
+    return re.compile(
+        rf"^(?P<prefix>#+)SBATCH[ \t]+{re.escape(key)}(?=[ \t=]|$)(?P<rest>.*)$",
+        re.M,
+    )
+
+
+def sbatch_line(key, value, sep) -> str:
+    """one #SBATCH directive for a parsed --submit argument"""
+    if value is None:
+        return f"#SBATCH {key}"
+    if sep == "=" and key.startswith("--"):
+        return f"#SBATCH {key}={shlex.quote(value)}"
+    return f"#SBATCH {key} {shlex.quote(value)}"
+
+
 def set_moccaslurm(
-    path, job_name=None, mail_user=None, partition=None, escape_bin_restart=False
+    path,
+    job_name=None,
+    mail_user=None,
+    partition=None,
+    escape_bin_restart=False,
+    sbatch_args=(),
 ):
     """updates the mocca.slurm file
 
@@ -421,6 +504,12 @@ def set_moccaslurm(
         mail_user (str): notification email (also uncomments the line if needed)
         partition (str): one of PARTITIONS; sets partition, time limit and memory
         escape_bin_restart (bool): run MOCCA in the escapers' restart mode
+        sbatch_args (iterable): (key, value, separator) raw sbatch arguments; each
+            must match an existing #SBATCH line and is applied last (so it overrides
+            the named options above)
+
+    Raises:
+        MoccaError: if a raw sbatch option has no matching #SBATCH line
     """
 
     path = fix_path(path)
@@ -445,12 +534,22 @@ def set_moccaslurm(
     )
 
     text = path.read_text()
+    raw_subs = []
+    for key, value, sep in sbatch_args:
+        pattern = sbatch_line_pattern(key)
+        if pattern.search(text) is None:
+            raise MoccaError(f"{path}: no #SBATCH line for {key}")
+        raw_subs.append((pattern, sbatch_line(key, value, sep)))
+
     for regex, line in subs:
         text, n = re.subn(rf"^{regex}$", lambda _: line, text, flags=re.M)
         if n == 0:
             logger.warning(f"{path.name}: nothing to update, no line matches /{regex}/")
         else:
             logger.info(f"{path.name}: {line}")
+    for pattern, line in raw_subs:
+        text = pattern.sub(lambda _: line, text)
+        logger.info(f"{path.name}: {line}")
     path.write_text(text)
 
 
@@ -563,13 +662,14 @@ def moccarun(
     escape_bin_restart=False,
     job_name=None,
     clean=None,
+    sbatch_args=(),
 ):
     """Prepare a simulation directory and, only if `run_sim`, start it.
 
     Preparation: mocca.ini and mocca.slurm (see prepare_inputs), `clean` (only what
     is left after the copy), the mocca binary (from `mocca_binary` or MOCCA's src/;
     skipped with `keep_mocca_binary`), then updates of mocca.ini (`moccaini`,
-    `partition`) and mocca.slurm (`job_name`, `mail_user`).
+    `partition`) and mocca.slurm (`job_name`, `mail_user`, `sbatch_args`).
     Nothing is submitted to SLURM or executed unless `run_sim` is set.
     """
     path = fix_path(path)
@@ -604,6 +704,7 @@ def moccarun(
         hours = PARTITIONS[partition][2]
         ini = {"runmaxcpu": int(RUNMAXCPU_FRAC * hours * 60)} | ini
     set_moccaini(path / "mocca.ini", **ini)
+    _warn_tcomp(path / "mocca.ini", partition)
 
     set_moccaslurm(
         path / "mocca.slurm",
@@ -611,6 +712,7 @@ def moccarun(
         mail_user=user_email,
         partition=partition,
         escape_bin_restart=escape_bin_restart,
+        sbatch_args=sbatch_args,
     )
 
     if not run_sim:
@@ -710,7 +812,7 @@ def parse_args(args=None):
     parser = ArgumentParser(
         description=f"""MOCCA simulation runner - prepare, compile and run MOCCA simulations on SLURM clusters.
 
-Without --run nothing is submitted or executed: simulation directories are only prepared.
+Without --run/--submit nothing is submitted or executed: simulation directories are only prepared.
 
 VERSION: {__VERSION__}
 """
@@ -743,7 +845,7 @@ VERSION: {__VERSION__}
         nargs="?",
         default=None,
         const="",
-        help="compile MOCCA in its src/ before preparing (comma-separated: clean,small,large)",
+        help="compile MOCCA in its src/ before preparing (comma-separated: clean,small,large); at most one path",
     )
     parser.add_argument(
         "--from",
@@ -785,14 +887,14 @@ VERSION: {__VERSION__}
         "--grid",
         type=str,
         default=None,
-        help="JSON string (or file) defining the simulation's grid",
+        help="JSON string (or file) defining the simulation's grid (exactly one path)",
     )
 
     # SLURM
     parser.add_argument(
         "--no-slurm",
         action="store_true",
-        help="with --run: execute mocca locally instead of sending a slurm job",
+        help="do not use slurm; cannot be combined with --run/--submit",
     )
     parser.add_argument(
         "--user-email",
@@ -830,16 +932,16 @@ VERSION: {__VERSION__}
     # EXECUTION
     parser.add_argument(
         "-r",
+        "--submit",
         "--run",
-        nargs="?",
-        const=True,
-        default=False,
-        dest="run_sim",
-        metavar="JOB_NAME",
-        help="execute simulation (submit to sbatch or run locally); without it only prepare files. "
-        "Optional value: the slurm job name, with placeholders {f} (simulation directory name) "
-        "and {d} (0-based counter, global for all simulations of one invocation); "
-        "default: the simulation directory name",
+        "--sbatch",
+        dest="submit",
+        nargs=REMAINDER,
+        default=None,
+        metavar="SBATCH_ARG",
+        help="submit the simulation(s); must be the last option: every following "
+        "argument is an sbatch option that replaces the matching #SBATCH line in "
+        "mocca.slurm (e.g. --run -J myjob -p short). Without it only prepare files",
     )
     parser.add_argument(
         "--escape-bin-restart",
@@ -872,9 +974,70 @@ VERSION: {__VERSION__}
     )
 
     args = parser.parse_args(args)
-    if args.run_sim == "":  # --run "": an empty job name is the same as no value
-        args.run_sim = True
     return args
+
+
+def parse_sbatch_args(tokens):
+    """Parse --submit arguments into (key, value, separator) updates.
+
+    A value may be attached with '=' or be the next argument. A token starting
+    with '-' starts a new option, so values that start with '-' need '='.
+    `value` is None for a bare flag.
+    """
+    updates = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if not token.startswith("-") or token in ("-", "--"):
+            raise MoccaError(
+                f"not an sbatch option: {token!r}; "
+                "paths and mrun options must come before --submit"
+            )
+        if "\n" in token:
+            raise MoccaError("newline in --submit argument")
+        if "=" in token:
+            key, value = token.split("=", 1)
+            if not key or key in ("-", "--"):
+                raise MoccaError(f"not an sbatch option: {token!r}")
+            if "\n" in value:
+                raise MoccaError("newline in --submit value")
+            updates.append((key, value, "="))
+            i += 1
+            continue
+
+        key = token
+        if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+            value = tokens[i + 1]
+            if "\n" in value:
+                raise MoccaError("newline in --submit value")
+            updates.append((key, value, " "))
+            i += 2
+        else:
+            updates.append((key, None, ""))
+            i += 1
+    return updates
+
+
+def validate_submit_args(args):
+    """Validate and parse --submit; returns the parsed sbatch updates."""
+    if args.submit is None:
+        return []
+
+    updates = parse_sbatch_args(args.submit)
+    if args.no_slurm:
+        raise MoccaError("--submit cannot be combined with --no-slurm")
+    if args.grep is not None:
+        raise MoccaError("--submit cannot be combined with --grep")
+    for key, _, _ in updates:
+        if key in ("--srun", "--no-slurm"):
+            raise MoccaError(f"{key} cannot be combined with --submit")
+        if key == "--grep":
+            raise MoccaError("--grep cannot be combined with --submit")
+        if key in SUBMIT_HINT_ONLY:
+            raise MoccaError(f"{key} must come before --submit (it is not a #SBATCH line)")
+        if key in SUBMIT_MRUN_ONLY:
+            raise MoccaError(f"{key} must come before --submit")
+    return updates
 
 
 def grid_targets(base, grid_arg):
@@ -909,7 +1072,30 @@ def work_requested(args) -> bool:
     """True if a simulation has to be prepared or run, so that --squeue comes after it"""
     return bool(args.paths) or any(
         getattr(args, d) is not None for d in ("make", "clean", "grid")
-    ) or args.run_sim
+    ) or args.submit is not None
+
+
+# options that need the simulation directory prepared; --make without any of them
+# (and without --mocca-src, which only locates MOCCA) means: just compile
+PREPARE_DESTS = (
+    "ref_dir",
+    "submit",
+    "clean",
+    "grid",
+    "moccaini",
+    "partition",
+    "no_slurm",
+    "wait",
+    "escape_bin_restart",
+    "keep_mocca_binary",
+    "user_email",
+    "mocca_binary",
+)
+
+
+def prepare_requested(args) -> bool:
+    """True if any option requiring the simulation dir to be prepared was given"""
+    return any(getattr(args, d, None) not in (None, False) for d in PREPARE_DESTS)
 
 
 def execute_srun(args) -> int:
@@ -921,6 +1107,8 @@ def execute_srun(args) -> int:
     extra = args.srun or []
     if extra and not extra[0].startswith("-"):
         raise MoccaError(f"--srun: not an srun argument: {extra[0]} (paths go before --srun)")
+    if any(arg.split("=", 1)[0] in {"--submit", "--run", "--sbatch"} for arg in extra):
+        raise MoccaError("--srun cannot be combined with --submit")
     job_name = args.paths[0].name if args.paths else None
     srun(job_name=job_name, extra=extra)
     return 0  # not reached: srun replaces this process
@@ -931,6 +1119,7 @@ def execute(args) -> int:
     if args.srun is not None:
         return execute_srun(args)
 
+    submit_updates = validate_submit_args(args)
     paths = paths_of(args)
 
     if args.grep is not None:
@@ -941,16 +1130,21 @@ def execute(args) -> int:
         if ignored := given_options(args, SQUEUE_IGNORED):
             logger.warning(f"--squeue only: ignoring {', '.join(ignored)}")
     else:
-        rc = execute_simulations(args)
+        rc = execute_simulations(args, submit_updates)
 
     if args.squeue:
         squeue()
     return rc
 
 
-def execute_simulations(args) -> int:
-    """Prepare (and, with --run, start) every simulation; returns 0 if all succeeded"""
+def execute_simulations(args, submit_updates=None) -> int:
+    """Prepare (and, with --submit, start) every simulation; returns 0 if all succeeded"""
     paths = paths_of(args)
+    if submit_updates is None:
+        submit_updates = parse_sbatch_args(args.submit or [])
+
+    if args.make is not None and len(paths) > 1:
+        raise MoccaError(f"--make needs at most one path, given {len(paths)}")
 
     # (path, extra mocca.ini changes) for every simulation
     if args.grid is not None:
@@ -961,24 +1155,52 @@ def execute_simulations(args) -> int:
     else:
         targets = [(p, {}) for p in paths]
 
-    user_email = get_user_email(args.user_email)
-
     # compile once, then per simulation: clean -> prepare -> run
     if args.make is not None:
         make_mocca(
-            resolve_mocca_src(args.mocca_src, targets[0][0]), opts=args.make.split(",")
+            resolve_mocca_src(args.mocca_src, paths[0]), opts=args.make.split(",")
+        )
+        if not prepare_requested(args):
+            logger.info("compiled; nothing to prepare (--make without other options)")
+            return 0
+
+    raw_mail = any(key == "--mail-user" for key, _, _ in submit_updates)
+    if raw_mail:
+        if args.user_email:
+            logger.warning("--submit --mail-user overrides --user-email")
+        user_email = None
+    else:
+        user_email = get_user_email(args.user_email)
+
+    raw_partition = any(
+        key in {"-p", "--partition", "--time", "--mem-per-cpu"}
+        for key, _, _ in submit_updates
+    )
+    if raw_partition and args.partition:
+        logger.warning(
+            "--submit sbatch options override mocca.slurm values set by --partition; "
+            "runmaxcpu still follows --partition"
+        )
+    elif any(key in {"-p", "--partition"} for key, _, _ in submit_updates):
+        logger.warning(
+            "--submit -p/--partition edits only mocca.slurm; runmaxcpu is not recalculated"
         )
 
+    submitting = args.submit is not None
     failed = []
     for i, (path, changes) in enumerate(targets):
         logger.info(f"== {fix_path(path)}")
         try:
-            job_name = args.run_sim if isinstance(args.run_sim, str) else None
-            if job_name is not None:
-                try:
-                    job_name = job_name.format(f=path.name, d=i)
-                except (KeyError, IndexError):
-                    raise MoccaError(f"bad --run job name template: {args.run_sim}")
+            sbatch_args = []
+            for key, value, sep in submit_updates:
+                if key in JOB_NAME_KEYS and value is not None:
+                    try:
+                        value = value.format(f=fix_path(path).name, d=i)
+                    except (KeyError, IndexError, ValueError):
+                        raise MoccaError(
+                            f"bad --submit job name template: {value}"
+                        )
+                sbatch_args.append((key, value, sep))
             moccarun(
                 path,
                 user_email,
@@ -989,18 +1211,18 @@ def execute_simulations(args) -> int:
                 moccaini=(args.moccaini or {}) | changes,
                 partition=args.partition,
                 wait=args.wait,
-                run_sim=bool(args.run_sim),
+                run_sim=submitting,
                 no_slurm=args.no_slurm,
                 escape_bin_restart=args.escape_bin_restart,
-                job_name=job_name,
                 clean=args.clean,
+                sbatch_args=sbatch_args,
             )
         except (MoccaError, OSError) as e:
             logger.error(f"{path}: {e}")
             failed.append(path)
 
     done = len(targets) - len(failed)
-    what = "started" if args.run_sim else "prepared, not started (use --run)"
+    what = "started" if submitting else "prepared, not started (use --run)"
     logger.info(f"finished: {done}/{len(targets)} simulation(s) {what}")
     if failed:
         logger.error(f"failed: {', '.join(str(p) for p in failed)}")

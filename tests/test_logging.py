@@ -187,6 +187,16 @@ class TestMainReportsEverything:
         assert self._main([str(tmp_path / "a")], monkeypatch) == 0
         assert has(log, "INFO", "1/1 simulation(s) prepared, not started")
 
+    def test_compile_only_needs_no_email(self, tmp_path, monkeypatch, log):
+        def no_email(e=None):
+            raise moccarun.MoccaError("no email anywhere")
+
+        monkeypatch.setattr(moccarun, "get_user_email", no_email)
+        monkeypatch.setattr(moccarun, "resolve_mocca_src", lambda *a, **k: "src")
+        monkeypatch.setattr(moccarun, "make_mocca", lambda *a, **k: None)
+        assert moccarun.main([str(tmp_path / "a"), "--make"]) == 0
+        assert has(log, "INFO", "nothing to prepare")
+
     def test_run_summary(self, tmp_path, monkeypatch, log):
         monkeypatch.setattr(moccarun, "moccarun", lambda *a, **k: None)
         self._main([str(tmp_path / "a"), "--run"], monkeypatch)

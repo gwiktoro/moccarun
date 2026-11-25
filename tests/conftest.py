@@ -29,6 +29,7 @@ n = 1000, 500  # trailing comment
 fracb = 0.95
 
 [Technical]
+tcomp = 20160.0
 runmaxcpu = 0
 """
 

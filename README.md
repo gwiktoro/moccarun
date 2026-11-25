@@ -35,6 +35,9 @@ mrun path/to/simulation --moccaini @params.json   # or @params.jsonc (comments a
 # Compile MOCCA (once), then prepare
 mrun path/to/simulation --make clean,large
 
+# Just compile (no files are prepared; the path only locates MOCCA)
+mrun path/to/simulation --make
+
 # Start from another simulation's mocca.ini, mocca.slurm, *_nbody.dat (always overwrites)
 mrun path/to/simulation --from path/to/reference
 
@@ -51,7 +54,14 @@ mrun path/to/simulation --clean all
 mrun --squeue
 
 # Submit a simulation, then list the queue
-mrun path/to/simulation --run --squeue
+mrun path/to/simulation --squeue --run
+
+# Replace existing #SBATCH lines with sbatch options (must be last)
+mrun path/to/simulation --submit -J myjob -p short --time=1:00:00
+
+# Job-name templates over several paths or a grid
+mrun path/to/sim1 path/to/sim2 --run -J 'job_{f}_{d}'
+mrun path/to/grid --grid '{"n": [1000, 2000]}' --run -J 'g_{d}'
 
 # Interactive shell on a compute node (equivalent to the srun command shown by --help)
 mrun --srun
@@ -62,19 +72,21 @@ mrun path/to/simulation --srun -w chuck-13 --mem-per-cpu=16GB
 
 ## Key Features
 
-- **Default is dry-run**: `mrun` only prepares files; use `-r`/`--run` to submit to sbatch
-- **Linear chaining**: `--make`, `--clean`, `--run` compose as compile → prepare (with `--clean` after the input copy) → run per path
+- **Default is dry-run**: `mrun` only prepares files; use `-r`/`--submit`/`--run`/`--sbatch` to submit to sbatch
+- **Submission is last**: `--submit` (and its aliases) must be the last option; every following argument is an sbatch option. Paths and mrun options go before it. Example: `mrun dir1 dir2 --run -J 'job_{f}_{d}'`
+- **Sbatch overrides**: each `--submit` argument replaces the matching existing `#SBATCH` line in `mocca.slurm` (commented `##SBATCH` lines included); keys are exact (`-J`, not `--job-name`). A missing line is an error. Raw sbatch options are applied last, so they override `-p`/`--user-email`/default job name. A value that starts with `-` must use `=`: `--submit --comment=-foo`. Raw `-p`/`--time`/`--mem-per-cpu` only edit `mocca.slurm`; `runmaxcpu` still follows `-p`/`--partition` (or stays unchanged)
+- **Linear chaining**: `--make`, `--clean`, `--submit` compose as compile → prepare (with `--clean` after the input copy) → run per path. `--make` alone (no other preparing option) only compiles — a bare path just locates MOCCA, nothing is created or copied. `--make` and `--grid` each require at most/exactly one path
 - **`--clean`**: clean output files (`outputs` keeps binary+data files; `all` keeps only ini+slurm). Runs **after** the `mocca.ini`/`mocca.slurm`/`*_nbody.dat` copy (from MOCCA's src or `--from`), before the binary copy — so `--from ref --clean all` starts from ref's configs with no nbody.dat files
-- **`--squeue`**: lists only your jobs, with a wide job-name column (`%.48j`); alone it just lists the queue (other options are reported as ignored), otherwise it runs **last**, after the simulations it was combined with
+- **`--squeue`**: lists only your jobs, with a wide job-name column (`%.48j`); alone it just lists the queue (other options are reported as ignored), otherwise it runs **last**, after the simulations it was combined with. Put it before `--submit` (`mrun dir --squeue --run`); a trailing `--squeue` is an sbatch argument
 - **`--srun`**: interactive shell on a compute node: `srun -N 1 -J <name> --mem-per-cpu=8GB -p bigmem --pty bash`. The job is named after the current directory (or the given path). Arguments after `--srun` are passed to srun, overriding the defaults (`-J NAME`, `-w NODE`, `--mem-per-cpu=16GB`, ...). `mrun` **becomes** `srun` (nothing is waited for, captured or logged, and there is no exit code): the terminal belongs to the session until it ends. It cannot be combined with any other option (a single path, only naming the job, is allowed)
-- **Paths are positional**: place them before option values, e.g. `mrun path/to/sim --make clean,large`. A path after `--make`/`--clean` is rejected as an unexpected option value
+- **Paths are positional**: place them before option values, e.g. `mrun path/to/sim --make clean,large`. A path after `--make`/`--clean` is rejected as an unexpected option value; a path after `--submit` is rejected as an sbatch argument
 - **MOCCA code**: looked up in `<git-root>/mocca/src` (MOCCA as a submodule/subdirectory of your project), else `<git-root>/src` (inside MOCCA's own repository); the first takes precedence. A candidate is accepted only if its git repository is named `mocca` on a remote and MOCCA-specific files are tracked by git there. Override with `--mocca-src PATH` (verified the same way)
 - **Preparation** (default `mrun`): creates the directory; copies `mocca.ini` (from `mocca-default-2pop.ini`) and `mocca.slurm` from MOCCA's `src/` **only if missing** (existing files are never overwritten, but `--moccaini`, `-p`, email, job name are still applied); `--from DIR` always overwrites them from `DIR`
 - **`--moccaini`**: changes `mocca.ini` values. Accepts a JSON object (`'{"n": 7}'`), a file (`@params.json`, `@params.jsonc` with comments), or `key=value;key2=value2` (values are strings, spaces around `=` and `,` optional). Applied to the copied/`--from` file, **before** `--grid` (so grid values win). Edited lines are normalized (`key = value`, one space after each comma, two spaces before a kept comment); changes are logged (`mocca.ini: n = 1000 -> 7`, or `no changes`)
 - **`mocca` binary**: copied from `<mocca-src>/mocca` (after `--make`, if given) on every run, never from `--from`. `--mocca-binary PATH` copies a specific binary instead; `-k`/`--keep-mocca-binary` does not copy it (keeps the existing one)
-- **Logging**: every action (directories created, files copied/kept/overwritten, `mocca.ini`/`mocca.slurm` edits, compilation, submission, cleaning), warning and rejection is logged to stderr at the default `INFO` level; a failing simulation does not stop the others, a summary is printed and the exit code is 1. `--logLevel DEBUG` adds the executed commands, `WARNING`/`ERROR` quiet it down
-- **Nothing runs without `--run`**: no `sbatch` (or local `--no-slurm` execution) otherwise
-- **Email**: auto-detected from CLI arg, env var, or git config
+- **Logging**: every action (directories created, files copied/kept/overwritten, `mocca.ini`/`mocca.slurm` edits, compilation, submission, cleaning), warning and rejection is logged to stderr at the default `INFO` level; a failing simulation does not stop the others, a summary is printed and the exit code is 1. `--logLevel DEBUG` adds the executed commands, `WARNING`/`ERROR` quiet it down. A `tcomp` in `mocca.ini` below the effective CPU limit (`runmaxcpu`, or the partition max when `runmaxcpu = 0`) is reported as a warning — MOCCA would then stop before the partition time is used up
+- **Nothing runs without `--submit`**: no `sbatch` execution otherwise. `--no-slurm` cannot be combined with submission
+- **Email**: auto-detected from CLI arg, env var, or git config; `--submit --mail-user=...` overrides it
 
 ## Email
 

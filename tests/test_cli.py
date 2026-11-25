@@ -126,32 +126,85 @@ class TestMakeArg:
             parse_args([".", "--make", bad])
 
 
-class TestRunArg:
-    def test_run_default_is_false(self):
-        assert parse_args(["."]).run_sim is False
+class TestSubmitArg:
+    def test_default_is_none(self):
+        assert parse_args(["."]).submit is None
 
-    @pytest.mark.parametrize("flag", ["--run", "-r"])
-    def test_run_flag(self, flag):
-        assert parse_args([flag]).run_sim is True
+    @pytest.mark.parametrize("flag", ["--submit", "--run", "--sbatch", "-r"])
+    def test_flag_without_tail(self, flag):
+        args = parse_args([".", flag])
+        assert (args.submit, args.paths) == ([], [Path(".")])
 
-    @pytest.mark.parametrize("flag", ["--run", "-r"])
-    def test_run_flag_with_path_after(self, flag):
-        args = parse_args([flag, ".", "sim"])
-        assert (args.run_sim, args.paths) == (".", [Path("sim")])
+    def test_multiple_paths_before_flag(self):
+        args = parse_args(["a", "b", "--run"])
+        assert (args.submit, args.paths) == ([], [Path("a"), Path("b")])
 
-    def test_run_job_name(self):
-        assert parse_args([".", "--run", "myjob"]).run_sim == "myjob"
+    def test_sbatch_args_after_flag(self):
+        args = parse_args(["a", "b", "--run", "-J", "job", "-p", "short"])
+        assert args.paths == [Path("a"), Path("b")]
+        assert args.submit == ["-J", "job", "-p", "short"]
 
-    def test_run_job_name_before_paths(self):
-        args = parse_args(["--run", "myjob", "a", "b"])
-        assert (args.run_sim, args.paths) == ("myjob", [Path("a"), Path("b")])
+    def test_paths_after_flag_are_sbatch_args(self):
+        args = parse_args(["--run", "a", "b"])
+        assert args.paths == []
+        assert args.submit == ["a", "b"]
+        with pytest.raises(moccarun.MoccaError, match="not an sbatch option"):
+            moccarun.parse_sbatch_args(args.submit)
 
-    def test_run_job_name_after_paths(self):
-        args = parse_args(["a", "b", "--run", "myjob"])
-        assert (args.run_sim, args.paths) == ("myjob", [Path("a"), Path("b")])
 
-    def test_run_empty_job_name_is_bare(self):
-        assert parse_args([".", "--run", ""]).run_sim is True
+class TestParseSbatchArgs:
+    def test_option_value_pairs(self):
+        assert moccarun.parse_sbatch_args(["-J", "job", "-w", "node"]) == [
+            ("-J", "job", " "),
+            ("-w", "node", " "),
+        ]
+
+    def test_equals_and_bare_flag(self):
+        assert moccarun.parse_sbatch_args(["--time=1:00:00", "--exclusive"]) == [
+            ("--time", "1:00:00", "="),
+            ("--exclusive", None, ""),
+        ]
+
+    def test_value_starting_with_dash_needs_equals(self):
+        assert moccarun.parse_sbatch_args(["--comment=-foo"]) == [("--comment", "-foo", "=")]
+
+    def test_bare_token_rejected(self):
+        with pytest.raises(moccarun.MoccaError, match="not an sbatch option"):
+            moccarun.parse_sbatch_args(["path"])
+
+    def test_double_dash_rejected(self):
+        with pytest.raises(moccarun.MoccaError, match="not an sbatch option"):
+            moccarun.parse_sbatch_args(["--"])
+
+
+class TestSubmitValidation:
+    def test_no_slurm_rejected(self, tmp_path):
+        assert moccarun.main([str(tmp_path), "--no-slurm", "--run"]) == 1
+
+    def test_grep_rejected(self, tmp_path):
+        assert moccarun.main(["--grep", "foo", str(tmp_path), "--run"]) == 1
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            ["--srun"],
+            ["--squeue"],
+            ["--make"],
+            ["--clean"],
+            ["--from", "ref"],
+            ["--grid", "{}"],
+            ["--submit"],
+        ],
+    )
+    def test_mrun_options_in_tail_rejected(self, tmp_path, tail):
+        assert moccarun.main([str(tmp_path), "--run", *tail]) == 1
+
+    @pytest.mark.parametrize("tail", [["--wait"], ["--help"], ["--version"]])
+    def test_options_with_before_hint_rejected(self, tmp_path, tail):
+        assert moccarun.main([str(tmp_path), "--run", *tail]) == 1
+
+    def test_path_in_tail_rejected(self, tmp_path):
+        assert moccarun.main([str(tmp_path), "--run", "other"]) == 1
 
 
 class TestSqueueArg:
@@ -186,7 +239,8 @@ class TestSrunArg:
 
 
 class TestMainChaining:
-    """main() chains: compile once -> per path: prepare (clean inside, after the input copy) -> run."""
+    """main() chains: compile once -> per path: prepare (clean inside, after the input copy) -> run.
+    --make without any preparing option only compiles (a bare path just locates MOCCA)."""
 
     @staticmethod
     def _run(argv, monkeypatch):
@@ -204,11 +258,23 @@ class TestMainChaining:
             "make", "run"
         ]
 
-    def test_default_only_prepares(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path)], monkeypatch) == ["run"]
+    def test_make_alone_only_compiles(self, tmp_path, monkeypatch):
+        assert self._run([str(tmp_path), "--make"], monkeypatch) == ["make"]
+
+    def test_make_with_path_only_compiles(self, tmp_path, monkeypatch):
+        assert self._run([str(tmp_path / "a"), "--make"], monkeypatch) == ["make"]
+
+    def test_make_with_mocca_src_only_compiles(self, tmp_path, monkeypatch):
+        assert self._run([str(tmp_path), "--make", "--mocca-src", "x"], monkeypatch) == ["make"]
 
     def test_make_then_run(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path), "--make"], monkeypatch) == ["make", "run"]
+        assert self._run([str(tmp_path), "--make", "--run"], monkeypatch) == ["make", "run"]
+
+    def test_make_with_partition_prepares(self, tmp_path, monkeypatch):
+        assert self._run([str(tmp_path), "--make", "-p", "short"], monkeypatch) == ["make", "run"]
+
+    def test_default_only_prepares(self, tmp_path, monkeypatch):
+        assert self._run([str(tmp_path)], monkeypatch) == ["run"]
 
     def test_clean_with_run(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path), "--clean", "all"], monkeypatch) == ["run"]
@@ -216,9 +282,12 @@ class TestMainChaining:
     def test_clean_skips_missing_dir(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path / "new"), "--clean"], monkeypatch) == ["run"]
 
-    def test_make_once_for_many_paths(self, tmp_path, monkeypatch):
-        order = self._run([str(tmp_path / "a"), str(tmp_path / "b"), "--make"], monkeypatch)
-        assert order == ["make", "run", "run"]
+    def test_make_needs_single_path(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(moccarun, "resolve_mocca_src", lambda *a, **k: "src")
+        monkeypatch.setattr(moccarun, "make_mocca", lambda *a, **k: calls.append("make"))
+        assert moccarun.main([str(tmp_path / "a"), str(tmp_path / "b"), "--make"]) == 1
+        assert calls == []
 
     def test_grid_expands_paths_and_ini(self, tmp_path, monkeypatch):
         calls = []

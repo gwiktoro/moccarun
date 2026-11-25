@@ -1,6 +1,6 @@
 [project]
 name = "moccarun"
-version = "2610121527"
+version = "2611250707"
 description = "MOCCA simulation runner for SLURM clusters"
 readme = "README.md"
 requires-python = ">=3.13"

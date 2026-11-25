@@ -105,6 +105,70 @@ class TestDefaultPrepare:
         assert has(log, "INFO", "no changes")
         assert "n = 7  # trailing comment\n" in (sim / "mocca.ini").read_text()
 
+    def test_default_ini_tcomp_not_below_limit(self, project, log):
+        prep(project.runs / "sim", partition="short")  # tcomp = 20160 > runmaxcpu = 1944
+        assert not has(log, "WARNING", "tcomp")
+
+
+class TestMakeAlone:
+    @staticmethod
+    def _stub_compile(monkeypatch, project):
+        monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: EMAIL)
+        monkeypatch.setattr(moccarun, "resolve_mocca_src", lambda *a, **k: project.src)
+        monkeypatch.setattr(moccarun, "make_mocca", lambda *a, **k: None)
+
+    def test_make_alone_creates_nothing(self, project, monkeypatch, log):
+        self._stub_compile(monkeypatch, project)
+        sim = project.runs / "sim"
+        assert moccarun.main([str(sim), "--make"]) == 0
+        assert not sim.exists()
+        assert has(log, "INFO", "nothing to prepare")
+
+    def test_make_with_run_prepares(self, project, calls, monkeypatch):
+        self._stub_compile(monkeypatch, project)
+        sim = project.runs / "sim"
+        assert moccarun.main([str(sim), "--make", "--run"]) == 0
+        assert (sim / "mocca").is_file()
+        assert (sim / "mocca.ini").is_file()
+
+
+class TestTcompWarning:
+    @staticmethod
+    def _sim(project, ini):
+        sim = project.runs / "sim"
+        sim.mkdir(parents=True)
+        (sim / "mocca.ini").write_text(ini)
+        (sim / "mocca.slurm").write_text("#SBATCH -J x\n./mocca > zzz\n")
+        return sim
+
+    @staticmethod
+    def _ini(tcomp="500.0", runmaxcpu="0"):
+        return f"[A]\ntcomp = {tcomp}\nrunmaxcpu = {runmaxcpu}\n"
+
+    def test_tcomp_below_runmaxcpu_warns(self, project, log):
+        prep(self._sim(project, self._ini()), partition="short")
+        assert has(log, "WARNING", "tcomp = 500")
+
+    def test_tcomp_below_partition_limit_warns_when_runmaxcpu_zero(self, project, log):
+        prep(self._sim(project, self._ini()), partition="short", moccaini={"runmaxcpu": 0})
+        assert has(log, "WARNING", "partition limit")
+
+    def test_no_warning_without_partition(self, project, log):
+        prep(self._sim(project, self._ini()))
+        assert not has(log, "WARNING", "tcomp")
+
+    def test_no_warning_when_tcomp_above_limit(self, project, log):
+        prep(self._sim(project, self._ini(tcomp="99999")), partition="short")
+        assert not has(log, "WARNING", "tcomp")
+
+    def test_no_warning_when_tcomp_absent(self, project, log):
+        prep(self._sim(project, "[A]\nrunmaxcpu = 0\n"), partition="short")
+        assert not has(log, "WARNING", "tcomp")
+
+    def test_moccaini_tcomp_overrides_and_silences(self, project, log):
+        prep(self._sim(project, self._ini()), partition="short", moccaini={"tcomp": 99999})
+        assert not has(log, "WARNING", "tcomp")
+
 
 class TestExistingConfigs:
     def test_existing_configs_untouched(self, project):
@@ -269,7 +333,7 @@ class TestNoSubmitWithoutRun:
 
 
 class TestRunJobName:
-    """--run JOB_NAME: {f} (simulation dir name) and {d} (0-based global counter)."""
+    """--run -J NAME: {f} (simulation dir name) and {d} (0-based global counter)."""
 
     @staticmethod
     def _main(monkeypatch, argv):
@@ -278,29 +342,93 @@ class TestRunJobName:
 
     def test_template(self, project, calls, monkeypatch):
         sim = project.runs / "sim"
-        assert self._main(monkeypatch, [str(sim), "--run", "job_{f}_{d}"]) == 0
+        assert self._main(monkeypatch, [str(sim), "--run", "-J", "job_{f}_{d}"]) == 0
         assert "#SBATCH -J job_sim_0\n" in (sim / "mocca.slurm").read_text()
         assert ["sbatch", "mocca.slurm"] in calls
 
     def test_plain_name(self, project, calls, monkeypatch):
         sim = project.runs / "sim"
-        assert self._main(monkeypatch, [str(sim), "--run", "myjob"]) == 0
+        assert self._main(monkeypatch, [str(sim), "--run", "-J", "myjob"]) == 0
         assert "#SBATCH -J myjob\n" in (sim / "mocca.slurm").read_text()
+
+    def test_dot_path_uses_resolved_dir_name(self, project, calls, monkeypatch):
+        sim = project.runs / "sim"
+        sim.mkdir(parents=True)
+        monkeypatch.chdir(sim)
+        assert self._main(monkeypatch, [".", "--run", "-J", "job_{f}"]) == 0
+        assert "#SBATCH -J job_sim\n" in (sim / "mocca.slurm").read_text()
+
+    def test_wait_before_submit(self, project, calls, monkeypatch):
+        sim = project.runs / "sim"
+        assert self._main(monkeypatch, [str(sim), "--wait", "--run"]) == 0
+        assert ["sbatch", "--wait", "mocca.slurm"] in calls
 
     def test_counter_increments_over_paths(self, project, calls, monkeypatch):
         a, b = project.runs / "a", project.runs / "b"
-        assert self._main(monkeypatch, [str(a), str(b), "--run", "x_{d}"]) == 0
+        assert self._main(monkeypatch, [str(a), str(b), "--run", "-J", "x_{d}"]) == 0
         assert "#SBATCH -J x_0\n" in (a / "mocca.slurm").read_text()
         assert "#SBATCH -J x_1\n" in (b / "mocca.slurm").read_text()
 
     def test_counter_increments_over_grid(self, project, calls, monkeypatch):
         base = project.runs / "grid"
-        argv = [str(base), "--grid", '{"n": [1, 2]}', "--run", "g_{d}"]
+        argv = [str(base), "--grid", '{"n": [1, 2]}', "--run", "-J", "g_{d}"]
         assert self._main(monkeypatch, argv) == 0
         assert "#SBATCH -J g_0\n" in (base / "n=1" / "mocca.slurm").read_text()
         assert "#SBATCH -J g_1\n" in (base / "n=2" / "mocca.slurm").read_text()
 
     def test_bad_template(self, project, calls, monkeypatch, log):
         sim = project.runs / "sim"
-        assert self._main(monkeypatch, [str(sim), "--run", "bad_{x}"]) == 1
-        assert has(log, "ERROR", "bad --run job name template")
+        assert self._main(monkeypatch, [str(sim), "--run", "-J", "bad_{x}"]) == 1
+        assert has(log, "ERROR", "bad --submit job name template")
+
+
+class TestSubmitSbatchLines:
+    @staticmethod
+    def _main(monkeypatch, argv):
+        monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: EMAIL)
+        return moccarun.main(argv)
+
+    def test_raw_overrides_template_line(self, project, calls, monkeypatch, log):
+        sim = project.runs / "sim"
+        argv = [str(sim), "--run", "-J", "myjob", "--time=1:00:00"]
+        assert self._main(monkeypatch, argv) == 0
+        slurm = (sim / "mocca.slurm").read_text()
+        assert "#SBATCH -J myjob\n" in slurm
+        assert "#SBATCH --time=1:00:00\n" in slurm
+        assert "#SBATCH --time=336:00:00\n" not in slurm
+        assert has(log, "INFO", "#SBATCH --time=1:00:00")
+
+    def test_raw_wins_over_partition(self, project, calls, monkeypatch):
+        sim = project.runs / "sim"
+        argv = [str(sim), "-p", "short", "--run", "--time=1:00:00"]
+        assert self._main(monkeypatch, argv) == 0
+        slurm = (sim / "mocca.slurm").read_text()
+        assert "#SBATCH -p short\n" in slurm
+        assert "#SBATCH --time=1:00:00\n" in slurm
+        assert "#SBATCH --mem-per-cpu=2999MB\n" in slurm
+
+    def test_raw_mail_user_skips_detection(self, project, calls, monkeypatch):
+        sim = project.runs / "sim"
+        monkeypatch.setattr(
+            moccarun, "get_user_email", lambda e=None: pytest.fail("should not be called")
+        )
+        assert self._main(monkeypatch, [str(sim), "--run", "--mail-user=raw@example.org"]) == 0
+        assert "#SBATCH --mail-user=raw@example.org\n" in (sim / "mocca.slurm").read_text()
+
+    def test_commented_line_is_updated(self, project, monkeypatch):
+        sim = project.runs / "sim"
+        assert self._main(monkeypatch, [str(sim), "--run", "--mail-user=new@example.org"]) == 0
+        slurm = (sim / "mocca.slurm").read_text()
+        assert "#SBATCH --mail-user=new@example.org\n" in slurm
+        assert "##SBATCH --mail-user" not in slurm
+
+    def test_missing_line_is_an_error(self, project, calls, monkeypatch, log):
+        sim = project.runs / "sim"
+        assert self._main(monkeypatch, [str(sim), "--run", "-w", "node"]) == 1
+        assert has(log, "ERROR", "no #SBATCH line for -w")
+        assert "-w node" not in (sim / "mocca.slurm").read_text()
+
+    def test_exact_key_only(self, project, calls, monkeypatch, log):
+        sim = project.runs / "sim"
+        assert self._main(monkeypatch, [str(sim), "--run", "--job-name=myjob"]) == 1
+        assert has(log, "ERROR", "no #SBATCH line for --job-name")
