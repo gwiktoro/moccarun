@@ -306,13 +306,13 @@ class TestBinary:
             prep(project.runs / "sim")
 
 
-class TestNoSubmitWithoutRun:
+class TestExecutionModes:
     def test_no_sbatch_by_default(self, project, calls):
         prep(project.runs / "sim")
         assert not any(c[0] in ("sbatch", "./mocca") for c in calls)
 
-    def test_no_slurm_without_run_does_nothing(self, project, calls):
-        prep(project.runs / "sim", no_slurm=True, wait=True)
+    def test_local_run_without_run_does_nothing(self, project, calls):
+        prep(project.runs / "sim", local_run=True, wait=True)
         assert not any(c[0] in ("sbatch", "./mocca") for c in calls)
 
     def test_run_submits(self, project, calls):
@@ -324,12 +324,55 @@ class TestNoSubmitWithoutRun:
         assert ["sbatch", "--wait", "mocca.slurm"] in calls
 
     def test_run_local(self, project, calls):
-        prep(project.runs / "sim", run_sim=True, no_slurm=True)
+        prep(project.runs / "sim", run_sim=True, local_run=True)
         assert ["./mocca"] in calls and not any(c[0] == "sbatch" for c in calls)
 
     def test_run_without_binary_fails(self, project, calls):
         with pytest.raises(moccarun.MoccaError, match="no mocca binary"):
             prep(project.runs / "sim", run_sim=True, keep_mocca_binary=True)
+
+
+class TestEmailOptionality:
+    @staticmethod
+    def _no_email(monkeypatch):
+        def no_email(e=None):
+            raise moccarun.MoccaError("No email provided")
+
+        monkeypatch.setattr(moccarun, "get_user_email", no_email)
+
+    def test_prepare_without_email_warns_and_keeps_commented_line(
+        self, project, calls, monkeypatch, log
+    ):
+        self._no_email(monkeypatch)
+        sim = project.runs / "sim"
+        assert moccarun.main([str(sim)]) == 0
+        assert "##SBATCH --mail-user" in (sim / "mocca.slurm").read_text()
+        assert has(log, "WARNING", "leaving --mail-user unchanged")
+        assert not any(c[0] == "sbatch" for c in calls)
+
+    def test_run_no_slurm_without_email_runs_locally(self, project, calls, monkeypatch, log):
+        self._no_email(monkeypatch)
+        sim = project.runs / "sim"
+        assert moccarun.main([str(sim), "--run-no-slurm"]) == 0
+        assert ["./mocca"] in calls and not any(c[0] == "sbatch" for c in calls)
+        assert has(log, "INFO", "run locally")
+
+    def test_submit_without_email_is_an_error(self, project, calls, monkeypatch, log):
+        self._no_email(monkeypatch)
+        sim = project.runs / "sim"
+        assert moccarun.main([str(sim), "--run"]) == 1
+        assert has(log, "ERROR", "No email provided")
+        assert not any(c[0] in ("sbatch", "./mocca") for c in calls)
+
+
+class TestValidationErrors:
+    def test_bad_slurm_path_is_a_mocca_error(self, project):
+        with pytest.raises(moccarun.MoccaError, match="Not a mocca slurm file"):
+            moccarun.set_moccaslurm(project.runs / "missing.slurm")
+
+    def test_unknown_make_option_is_a_mocca_error(self, project):
+        with pytest.raises(moccarun.MoccaError, match="Unknown options"):
+            moccarun.make_mocca(project.src, opts=["bogus"])
 
 
 class TestRunJobName:
@@ -350,6 +393,13 @@ class TestRunJobName:
         sim = project.runs / "sim"
         assert self._main(monkeypatch, [str(sim), "--run", "-J", "myjob"]) == 0
         assert "#SBATCH -J myjob\n" in (sim / "mocca.slurm").read_text()
+
+    def test_name_with_space_is_quoted(self, project, calls, monkeypatch):
+        sim = project.runs / "sim"
+        assert self._main(monkeypatch, [str(sim), "--run", "-J", "my job"]) == 0
+        slurm = (sim / "mocca.slurm").read_text()
+        assert "#SBATCH -J 'my job'\n" in slurm
+        assert "\n#SBATCH --mail-user" in slurm  # no injected directive
 
     def test_dot_path_uses_resolved_dir_name(self, project, calls, monkeypatch):
         sim = project.runs / "sim"

@@ -64,8 +64,8 @@ class TestMoccainiArg:
     def test_version_flag_accepted(self):
         assert parse_args(["--version"]).version is True
 
-    def test_no_slurm_flag(self):
-        assert parse_args(["--no-slurm", "."]).no_slurm is True
+    def test_run_no_slurm_flag(self):
+        assert parse_args(["--run-no-slurm", "."]).run_no_slurm is True
 
     def test_no_path_means_current_dir(self):
         from pathlib import Path
@@ -77,7 +77,7 @@ class TestMoccainiArg:
     def test_multiple_paths_accepted(self):
         assert len(parse_args(["path1", "path2", "path3"]).paths) == 3
 
-    @pytest.mark.parametrize("flag", ["--dry-run", "--moccainipath=x"])
+    @pytest.mark.parametrize("flag", ["--dry-run", "--moccainipath=x", "--no-slurm"])
     def test_removed_flags_rejected(self, flag):
         with pytest.raises(SystemExit):
             parse_args([flag, "."])
@@ -178,8 +178,8 @@ class TestParseSbatchArgs:
 
 
 class TestSubmitValidation:
-    def test_no_slurm_rejected(self, tmp_path):
-        assert moccarun.main([str(tmp_path), "--no-slurm", "--run"]) == 1
+    def test_run_no_slurm_rejected_with_submit(self, tmp_path):
+        assert moccarun.main([str(tmp_path), "--run-no-slurm", "--run"]) == 1
 
     def test_grep_rejected(self, tmp_path):
         assert moccarun.main(["--grep", "foo", str(tmp_path), "--run"]) == 1
@@ -194,6 +194,7 @@ class TestSubmitValidation:
             ["--from", "ref"],
             ["--grid", "{}"],
             ["--submit"],
+            ["--run-no-slurm"],
         ],
     )
     def test_mrun_options_in_tail_rejected(self, tmp_path, tail):
@@ -392,3 +393,34 @@ class TestMakeMocca:
         assert params.read_text() == (
             "      PARAMETER (NMAX=5200000,NBMAX3=5200000,NZONMA=20100,NSUPZO=600)\n"
         )
+
+
+class TestGridTargets:
+    """Grid values: scalars/strings are one value, lists stay sequences."""
+
+    def test_scalar_and_string_become_single_values(self, tmp_path):
+        assert list(moccarun.grid_targets(tmp_path, '{"n": 100}')) == [
+            (tmp_path / "n=100", {"n": 100})
+        ]
+        assert list(moccarun.grid_targets(tmp_path, '{"n": "ab"}')) == [
+            (tmp_path / "n=ab", {"n": "ab"})
+        ]
+
+    def test_list_stays_multiple(self, tmp_path):
+        assert [p.name for p, _ in moccarun.grid_targets(tmp_path, '{"n": [1, 2]}')] == [
+            "n=1",
+            "n=2",
+        ]
+
+    def test_path_separators_are_sanitised(self, tmp_path):
+        targets = list(moccarun.grid_targets(tmp_path, '{"n": ["a/b", "x y"]}'))
+        assert [p.name for p, _ in targets] == ["n=a_b", "n=x_y"]
+        assert all(p.parent == tmp_path for p, _ in targets)
+
+    def test_non_object_rejected(self, tmp_path):
+        with pytest.raises(moccarun.MoccaError, match="JSON object"):
+            list(moccarun.grid_targets(tmp_path, "[1, 2]"))
+
+    def test_unsupported_value_rejected(self, tmp_path):
+        with pytest.raises(moccarun.MoccaError, match="unsupported value"):
+            list(moccarun.grid_targets(tmp_path, '{"n": {"a": 1}}'))

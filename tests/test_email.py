@@ -6,6 +6,8 @@ import pytest
 import moccarun
 from moccarun import get_user_email
 
+from .conftest import has
+
 
 @pytest.fixture
 def git_email(monkeypatch):
@@ -43,6 +45,22 @@ class TestGetUserEmail:
         git_email(None)
         with pytest.raises(ValueError, match="No email provided"):
             get_user_email()
+
+
+class TestOptionalUserEmail:
+    """Preparing or running locally only warns when no email is discoverable."""
+
+    def test_returns_discovered_email(self, monkeypatch):
+        monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: "a@b.c")
+        assert moccarun.optional_user_email() == "a@b.c"
+
+    def test_missing_email_warns_and_returns_none(self, monkeypatch, log):
+        def no_email(e=None):
+            raise moccarun.MoccaError("No email provided")
+
+        monkeypatch.setattr(moccarun, "get_user_email", no_email)
+        assert moccarun.optional_user_email() is None
+        assert has(log, "WARNING", "leaving --mail-user unchanged")
 
 
 class TestGitUserEmail:

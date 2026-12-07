@@ -253,7 +253,7 @@ class TestSrunIsExclusive:
             ["-p", "short"],
             ["--from", "ref"],
             ["--moccaini", "{}"],
-            ["--no-slurm"],
+            ["--run-no-slurm"],
             ["--wait"],
             ["-k"],
             ["--squeue"],

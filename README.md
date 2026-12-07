@@ -24,6 +24,9 @@ mrun path/to/simulation
 # Run it (submit to sbatch)
 mrun path/to/simulation --run
 
+# Run it locally, without sbatch or an email
+mrun path/to/simulation --run-no-slurm
+
 # Short alias for --partition
 mrun path/to/simulation -p short
 
@@ -85,8 +88,8 @@ mrun path/to/simulation --srun -w chuck-13 --mem-per-cpu=16GB
 - **`--moccaini`**: changes `mocca.ini` values. Accepts a JSON object (`'{"n": 7}'`), a file (`@params.json`, `@params.jsonc` with comments), or `key=value;key2=value2` (values are strings, spaces around `=` and `,` optional). Applied to the copied/`--from` file, **before** `--grid` (so grid values win). Edited lines are normalized (`key = value`, one space after each comma, two spaces before a kept comment); changes are logged (`mocca.ini: n = 1000 -> 7`, or `no changes`)
 - **`mocca` binary**: copied from `<mocca-src>/mocca` (after `--make`, if given) on every run, never from `--from`. `--mocca-binary PATH` copies a specific binary instead; `-k`/`--keep-mocca-binary` does not copy it (keeps the existing one)
 - **Logging**: every action (directories created, files copied/kept/overwritten, `mocca.ini`/`mocca.slurm` edits, compilation, submission, cleaning), warning and rejection is logged to stderr at the default `INFO` level; a failing simulation does not stop the others, a summary is printed and the exit code is 1. `--logLevel DEBUG` adds the executed commands, `WARNING`/`ERROR` quiet it down. A `tcomp` in `mocca.ini` below the effective CPU limit (`runmaxcpu`, or the partition max when `runmaxcpu = 0`) is reported as a warning — MOCCA would then stop before the partition time is used up
-- **Nothing runs without `--submit`**: no `sbatch` execution otherwise. `--no-slurm` cannot be combined with submission
-- **Email**: auto-detected from CLI arg, env var, or git config; `--submit --mail-user=...` overrides it
+- **Nothing is submitted without `--submit`**: `mrun` only prepares files by default. `--run-no-slurm` executes MOCCA locally instead of submitting; it cannot be combined with `--submit` (nor with `--srun`)
+- **Email**: auto-detected from CLI arg, env var, or git config. It is required to submit; without it a prepare or `--run-no-slurm` only warns and leaves `##SBATCH --mail-user` unchanged. `--submit --mail-user=...` overrides detection
 
 ## Email
 
@@ -96,6 +99,8 @@ SLURM notifications use email auto-detected in this priority:
 3. `git config user.email`
 4. `EMAIL` env var
 
+Missing email is an error with `--submit`, but only a warning when preparing or running locally (`--run-no-slurm`).
+
 ## Development
 
 ```bash
@@ -104,6 +109,10 @@ make test        # uv run pytest
 make setup-hooks # enable pre-commit hook (auto-stamps version YYMMDDHHMM)
 make clean
 ```
+
+Code map for the single-module CLI (`moccarun.py`): constants and `MoccaError` → path/subprocess/email helpers → MOCCA discovery → `mocca.ini`/`mocca.slurm` editors → SLURM commands → `moccarun()`/`make_mocca()` → `parse_args()`/validation/grid → `main()`.
+
+Optional lint: `uv tool run ruff check moccarun.py tests` (not enforced by CI).
 
 ---
 

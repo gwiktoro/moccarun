@@ -123,13 +123,13 @@ class TestRunIsReported:
 
     def test_local_run_reported(self, project, monkeypatch, log):
         fake_run(monkeypatch, mocca=0)
-        prep(project.runs / "sim", run_sim=True, no_slurm=True)
+        prep(project.runs / "sim", run_sim=True, local_run=True)
         assert has(log, "INFO", "locally") and has(log, "INFO", "local run finished")
 
     def test_local_run_failure_not_ignored(self, project, monkeypatch):
         fake_run(monkeypatch, mocca=3)
         with pytest.raises(moccarun.MoccaError, match="exit code 3"):
-            prep(project.runs / "sim", run_sim=True, no_slurm=True)
+            prep(project.runs / "sim", run_sim=True, local_run=True)
 
 
 class TestMakeAndClean:
