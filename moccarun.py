@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-__VERSION__ = "2611250707"
+__VERSION__ = "2612070742"
 
 import getpass
 import json
@@ -16,6 +16,9 @@ from itertools import product
 from pathlib import Path
 
 from loguru import logger
+
+# Code map: constants/errors -> helpers -> MOCCA discovery -> file editors ->
+# SLURM commands -> preparation/execution -> CLI parsing -> main().
 
 # Name of the MOCCA git repository (last component of a remote URL, e.g. .../mocca/mocca.git)
 MOCCA_REPO_NAME = "mocca"
@@ -72,79 +75,21 @@ SOURCE_SUFFIXES = {".f", ".f90", ".f95", ".f03", ".f08", ".h"}
 # argparse dest -> option name, for the dests argparse renames
 OPTION_NAMES = {"ref_dir": "from", "keep_mocca_binary": "keep-mocca-binary"}
 
-# options --srun (an interactive shell) refuses to be combined with
-SRUN_EXCLUSIVE = (
-    "grep",
-    "make",
-    "clean",
-    "grid",
-    "moccaini",
-    "mocca_src",
-    "mocca_binary",
-    "ref_dir",
-    "keep_mocca_binary",
-    "partition",
-    "user_email",
-    "no_slurm",
-    "submit",
-    "wait",
-    "escape_bin_restart",
-    "squeue",
-)
-
-# options that cannot appear in the --submit tail (they must come before it)
-SUBMIT_MRUN_ONLY = {
-    "--squeue",
-    "--srun",
-    "--make",
-    "--clean",
-    "--from",
-    "--moccaini",
-    "--grid",
-    "--grep",
-    "--mocca-src",
-    "--mocca-binary",
-    "--keep-mocca-binary",
-    "--no-slurm",
-    "--user-email",
-    "--escape-bin-restart",
-    "--logLevel",
-    "--submit",
-    "--run",
-    "--sbatch",
-}
-# mrun/command-line-only options in the --submit tail: give a "put it before" hint
-SUBMIT_HINT_ONLY = {"--wait", "--help", "--version"}
-
 # --submit values that are job-name templates ({f} and {d} are expanded)
 JOB_NAME_KEYS = {"-J", "--job-name"}
-
-# options ignored when --squeue is all that is asked for (no simulation to prepare)
-SQUEUE_IGNORED = (
-    "mocca_src",
-    "mocca_binary",
-    "ref_dir",
-    "keep_mocca_binary",
-    "moccaini",
-    "partition",
-    "user_email",
-    "no_slurm",
-    "wait",
-    "escape_bin_restart",
-)
 
 
 class MoccaError(ValueError):
     """User-facing error: reported by main() without a traceback."""
 
 
-def fix_path(path):
+def fix_path(path: str | Path) -> Path:
     """ensure that the path is Path() class and is absolute"""
 
     return Path(path).expanduser().absolute()
 
 
-def run(cmd, **kwargs):
+def run(cmd: str | list[str], **kwargs) -> subprocess.CompletedProcess:
     """Run subprocess command
 
     A `str` command is run through the shell, a list is run directly.
@@ -203,6 +148,15 @@ def get_user_email(cli_email: str | None = None) -> str:
         "No email provided. Set --user-email, MOCCARUN_EMAIL env var, "
         "configure git (git config --global user.email), or set EMAIL env var."
     )
+
+
+def optional_user_email(cli_email: str | None = None) -> str | None:
+    """Email for a run without submission; a missing one is only a warning."""
+    try:
+        return get_user_email(cli_email)
+    except MoccaError:
+        logger.warning("no email found; leaving --mail-user unchanged (nothing will be submitted)")
+        return None
 
 
 def clean_dir(path, keep=None):
@@ -513,15 +467,16 @@ def set_moccaslurm(
     """
 
     path = fix_path(path)
-    assert path.is_file() and path.name == "mocca.slurm", (
-        f"Not a mocca slurm file! {path=}"
-    )
+    if not path.is_file() or path.name != "mocca.slurm":
+        raise MoccaError(f"Not a mocca slurm file! {path=}")
 
     subs = []  # (regex, new line)
     if job_name is not None:
-        subs.append((r"#+SBATCH -J .*", f"#SBATCH -J {job_name}"))
+        subs.append((r"#+SBATCH -J .*", f"#SBATCH -J {shlex.quote(str(job_name))}"))
     if mail_user is not None:
-        subs.append((r"#+SBATCH --mail-user=.*", f"#SBATCH --mail-user={mail_user}"))
+        subs.append(
+            (r"#+SBATCH --mail-user=.*", f"#SBATCH --mail-user={shlex.quote(str(mail_user))}")
+        )
     if partition is not None:
         time, mem, _ = PARTITIONS[partition]
         subs += [
@@ -658,7 +613,7 @@ def moccarun(
     partition=None,
     wait=False,
     run_sim=False,
-    no_slurm=False,
+    local_run=False,
     escape_bin_restart=False,
     job_name=None,
     clean=None,
@@ -670,7 +625,8 @@ def moccarun(
     is left after the copy), the mocca binary (from `mocca_binary` or MOCCA's src/;
     skipped with `keep_mocca_binary`), then updates of mocca.ini (`moccaini`,
     `partition`) and mocca.slurm (`job_name`, `mail_user`, `sbatch_args`).
-    Nothing is submitted to SLURM or executed unless `run_sim` is set.
+    Nothing is submitted to SLURM or executed unless `run_sim` is set; with
+    `local_run` MOCCA is executed directly instead of being submitted to sbatch.
     """
     path = fix_path(path)
 
@@ -716,13 +672,13 @@ def moccarun(
     )
 
     if not run_sim:
-        logger.info(f"prepared {path}; not started (use --run to execute)")
+        logger.info(f"prepared {path}; not started (use --run or --run-no-slurm to execute)")
         return
 
     if not (path / "mocca").is_file():
         raise MoccaError(f"no mocca binary in {path}")
 
-    if no_slurm:
+    if local_run:
         argv, _ = mocca_command(escape_bin_restart)
         out = "zzz-escape-bin-restart" if escape_bin_restart else "zzz"
         logger.info(f"running {' '.join(argv)} locally in {path} (output: {out})")
@@ -756,7 +712,8 @@ def make_mocca(src, opts=None) -> None:
             small | large - changes params.h to account for small or large memory usage (use only one!)
     """
     opts = set(filter(None, opts or []))
-    assert not (unknown := opts - MOCCA_MAKE_OPTS), f"Unknown options: {unknown=}"
+    if unknown := opts - MOCCA_MAKE_OPTS:
+        raise MoccaError(f"Unknown options: {unknown=}")
 
     src = fix_path(src)
 
@@ -892,11 +849,6 @@ VERSION: {__VERSION__}
 
     # SLURM
     parser.add_argument(
-        "--no-slurm",
-        action="store_true",
-        help="do not use slurm; cannot be combined with --run/--submit",
-    )
-    parser.add_argument(
         "--user-email",
         type=str,
         default=None,
@@ -930,6 +882,12 @@ VERSION: {__VERSION__}
     )
 
     # EXECUTION
+    parser.add_argument(
+        "--run-no-slurm",
+        action="store_true",
+        help="run MOCCA locally in the simulation directory (./mocca > zzz); "
+        "no sbatch submission and no email needed; cannot be combined with --submit",
+    )
     parser.add_argument(
         "-r",
         "--submit",
@@ -1024,34 +982,46 @@ def validate_submit_args(args):
         return []
 
     updates = parse_sbatch_args(args.submit)
-    if args.no_slurm:
-        raise MoccaError("--submit cannot be combined with --no-slurm")
+    if args.run_no_slurm:
+        raise MoccaError("--submit cannot be combined with --run-no-slurm")
     if args.grep is not None:
         raise MoccaError("--submit cannot be combined with --grep")
     for key, _, _ in updates:
-        if key in ("--srun", "--no-slurm"):
+        if key in ("--srun", "--run-no-slurm"):
             raise MoccaError(f"{key} cannot be combined with --submit")
         if key == "--grep":
             raise MoccaError("--grep cannot be combined with --submit")
-        if key in SUBMIT_HINT_ONLY:
-            raise MoccaError(f"{key} must come before --submit (it is not a #SBATCH line)")
-        if key in SUBMIT_MRUN_ONLY:
-            raise MoccaError(f"{key} must come before --submit")
+    # Other mrun options in the tail fail naturally: they have no #SBATCH line.
     return updates
 
 
-def grid_targets(base, grid_arg):
-    """(path, mocca.ini changes) for every point of the grid, JSON string or file"""
+def grid_targets(base: str | Path, grid_arg: str):
+    """(path, mocca.ini changes) for every point of the grid, JSON string or file."""
     grid_file = Path(grid_arg)
     try:
         grid = json.loads(grid_file.read_text() if grid_file.is_file() else grid_arg)
     except json.JSONDecodeError as e:
         raise MoccaError(f"--grid is neither a JSON file nor a JSON string: {e}") from e
+    if not isinstance(grid, dict):
+        raise MoccaError("--grid must be a JSON object of parameter -> value(s)")
 
-    for vals in product(*grid.values()):
-        changes = dict(zip(grid.keys(), vals))
-        name = "_".join(f"{k}={v}" for k, v in changes.items()).replace(" ", "")
-        yield base / name, changes
+    # A scalar or a string is a single value, not a sequence to iterate over.
+    values = {}
+    for key, val in grid.items():
+        if isinstance(val, (list, tuple)):
+            values[key] = val
+        elif isinstance(val, (str, int, float, bool)):
+            values[key] = [val]
+        else:
+            raise MoccaError(f"--grid: unsupported value for {key!r}: {val!r}")
+
+    for vals in product(*values.values()):
+        changes = dict(zip(values.keys(), vals))
+        name = "_".join(
+            f"{re.sub(r'[/\\\s]+', '_', str(k))}={re.sub(r'[/\\\s]+', '_', str(v))}"
+            for k, v in changes.items()
+        )
+        yield Path(base) / name, changes
 
 
 def paths_of(args) -> list[Path]:
@@ -1059,50 +1029,44 @@ def paths_of(args) -> list[Path]:
     return args.paths or [Path(".")]
 
 
-def given_options(args, dests) -> list[str]:
-    """the options of `dests` that were given, as --option names (a bare flag counts)"""
-    return [
-        "--" + OPTION_NAMES.get(d, d).replace("_", "-")
-        for d in dests
-        if getattr(args, d, None) not in (None, False)
-    ]
+def other_options(args, allowed: set[str]) -> list[str]:
+    """--option names of given options outside `allowed`, sorted (bare flags count).
+
+    Derived straight from the parsed arguments, so option groups need no registry.
+    """
+    return sorted(
+        "--" + OPTION_NAMES.get(k, k.replace("_", "-"))
+        for k, v in vars(args).items()
+        if k not in allowed and v not in (None, False)
+    )
+
+
+BASE_ALLOWED = {"paths", "version", "logLevel"}
 
 
 def work_requested(args) -> bool:
     """True if a simulation has to be prepared or run, so that --squeue comes after it"""
-    return bool(args.paths) or any(
-        getattr(args, d) is not None for d in ("make", "clean", "grid")
-    ) or args.submit is not None
-
-
-# options that need the simulation directory prepared; --make without any of them
-# (and without --mocca-src, which only locates MOCCA) means: just compile
-PREPARE_DESTS = (
-    "ref_dir",
-    "submit",
-    "clean",
-    "grid",
-    "moccaini",
-    "partition",
-    "no_slurm",
-    "wait",
-    "escape_bin_restart",
-    "keep_mocca_binary",
-    "user_email",
-    "mocca_binary",
-)
+    return (
+        bool(args.paths)
+        or any(getattr(args, d) is not None for d in ("make", "clean", "grid"))
+        or args.submit is not None
+        or args.run_no_slurm
+    )
 
 
 def prepare_requested(args) -> bool:
-    """True if any option requiring the simulation dir to be prepared was given"""
-    return any(getattr(args, d, None) not in (None, False) for d in PREPARE_DESTS)
+    """True if any option requiring the simulation dir to be prepared was given.
+
+    --make alone (and --mocca-src, which only locates MOCCA) just compiles.
+    """
+    return bool(other_options(args, BASE_ALLOWED | {"make", "mocca_src", "squeue"}))
 
 
 def execute_srun(args) -> int:
     """--srun: an interactive shell, alone or with a single path naming the job"""
     if len(args.paths) > 1:
         raise MoccaError(f"--srun takes at most one path, given {len(args.paths)}")
-    if others := given_options(args, SRUN_EXCLUSIVE):
+    if others := other_options(args, BASE_ALLOWED | {"srun"}):
         raise MoccaError(f"--srun cannot be combined with {', '.join(others)}")
     extra = args.srun or []
     if extra and not extra[0].startswith("-"):
@@ -1127,7 +1091,7 @@ def execute(args) -> int:
         rc = 0
     elif args.squeue and not work_requested(args):
         rc = 0  # nothing to prepare: the queue listing is all that was asked for
-        if ignored := given_options(args, SQUEUE_IGNORED):
+        if ignored := other_options(args, BASE_ALLOWED | {"squeue"}):
             logger.warning(f"--squeue only: ignoring {', '.join(ignored)}")
     else:
         rc = execute_simulations(args, submit_updates)
@@ -1169,8 +1133,10 @@ def execute_simulations(args, submit_updates=None) -> int:
         if args.user_email:
             logger.warning("--submit --mail-user overrides --user-email")
         user_email = None
+    elif args.submit is not None:
+        user_email = get_user_email(args.user_email)  # required to submit
     else:
-        user_email = get_user_email(args.user_email)
+        user_email = optional_user_email(args.user_email)  # prepare/local run only
 
     raw_partition = any(
         key in {"-p", "--partition", "--time", "--mem-per-cpu"}
@@ -1187,6 +1153,9 @@ def execute_simulations(args, submit_updates=None) -> int:
         )
 
     submitting = args.submit is not None
+    local_run = args.run_no_slurm
+    if local_run and args.wait:
+        logger.warning("--wait has no effect with --run-no-slurm")
     failed = []
     for i, (path, changes) in enumerate(targets):
         logger.info(f"== {fix_path(path)}")
@@ -1211,8 +1180,8 @@ def execute_simulations(args, submit_updates=None) -> int:
                 moccaini=(args.moccaini or {}) | changes,
                 partition=args.partition,
                 wait=args.wait,
-                run_sim=submitting,
-                no_slurm=args.no_slurm,
+                run_sim=submitting or local_run,
+                local_run=local_run,
                 escape_bin_restart=args.escape_bin_restart,
                 clean=args.clean,
                 sbatch_args=sbatch_args,
@@ -1222,7 +1191,13 @@ def execute_simulations(args, submit_updates=None) -> int:
             failed.append(path)
 
     done = len(targets) - len(failed)
-    what = "started" if submitting else "prepared, not started (use --run)"
+    what = (
+        "started"
+        if submitting
+        else "run locally"
+        if local_run
+        else "prepared, not started (use --run or --run-no-slurm)"
+    )
     logger.info(f"finished: {done}/{len(targets)} simulation(s) {what}")
     if failed:
         logger.error(f"failed: {', '.join(str(p) for p in failed)}")
