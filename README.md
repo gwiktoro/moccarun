@@ -9,11 +9,9 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 make install
 ```
 
-Installs the `mrun` CLI from the current branch (`uv tool install .`). Optionally enable the pre-commit hook that auto-stamps the version:
+Installs the `mrun` CLI from the current branch (`uv tool install .`).
 
-```bash
-make setup-hooks
-```
+The version is derived from git tags by [setuptools-scm](https://github.com/pypa/setuptools-scm) at build time, so `mrun --version` identifies the exact code: `0.2.0` on a tag, `0.2.0.dev4+g1a2b3c4` four commits later, with a `+...d20261210` suffix when the work tree is dirty. Nothing needs to be bumped by hand.
 
 ## Quick Start
 
@@ -71,6 +69,13 @@ mrun --srun
 
 # ... on a specific node, with more memory
 mrun path/to/simulation --srun -w chuck-13 --mem-per-cpu=16GB
+
+# Standalone tools (each runs alone in the current directory; --squeue may be added)
+mrun --gitlog 10                        # graph the last 10 commits from all remotes
+mrun --jupyterlab                       # start Jupyter Lab (installed with uv if missing)
+mrun --nodetunnel 8888:chuck-13:8888     # ssh -L 8888:localhost:8888 (via $NODETUNNEL_JUMP)
+mrun --nvr me@chuck:6666                 # remote nvim in neovide through an ssh tunnel
+mrun --duckdb "SELECT tsnap, count(*) FROM snapshot GROUP BY ALL"   # in a sim dir
 ```
 
 ## Key Features
@@ -91,6 +96,29 @@ mrun path/to/simulation --srun -w chuck-13 --mem-per-cpu=16GB
 - **Nothing is submitted without `--submit`**: `mrun` only prepares files by default. `--run-no-slurm` executes MOCCA locally instead of submitting; it cannot be combined with `--submit` (nor with `--srun`)
 - **Email**: auto-detected from CLI arg, env var, or git config. It is required to submit; without it a prepare or `--run-no-slurm` only warns and leaves `##SBATCH --mail-user` unchanged. `--submit --mail-user=...` overrides detection
 
+## Standalone tools
+
+These modes are independent of the SLURM core. Each one must be the only command
+(plus its own arguments); only `--squeue` may be added. They work in the current
+directory.
+
+| option | what it does |
+|---|---|
+| `--gitlog [N]` | `git fetch --all --prune`, then a graph of the last N (default 20) commits from all remotes |
+| `--jupyterlab` | starts Jupyter Lab; if it is missing, `uv add` of Jupyter Lab + extensions and `nbdime config-git --enable` first |
+| `--nodetunnel [L:]NODE:P [ssh args...]` | port forward to a cluster node (`ssh -N -J $NODETUNNEL_JUMP ...`, jump host default `chuck`); the local port is bumped until free; must be last |
+| `--nvr HOST[:PORT]` | tunnels to a remote nvim (`--listen`, default port 6666) and opens neovide on it |
+| `--duckdb SQL` | runs SQL on `system.dat` / `snapshot.dat` of the current simulation directory |
+
+`--duckdb` (needs the DuckDB CLI) exposes two views built on the fly from the files'
+own JSON headers: `system` and `snapshot`. In `snapshot`, every row carries its
+marker values `tsnap`, `nsnap` and `outputIdsnap`. The data is streamed through
+`tr`/`sed`/`nl` into DuckDB, so nothing is loaded into memory: a query scans the
+file once, but only the columns it references are parsed. For repeated slice
+queries, materialize once:
+`mrun --duckdb "COPY (SELECT * FROM snapshot) TO 'snapshot.parquet'"` and query
+the Parquet file afterwards.
+
 ## Email
 
 SLURM notifications use email auto-detected in this priority:
@@ -106,7 +134,6 @@ Missing email is an error with `--submit`, but only a warning when preparing or 
 ```bash
 make sync        # uv sync --extra dev
 make test        # uv run pytest
-make setup-hooks # enable pre-commit hook (auto-stamps version YYMMDDHHMM)
 make clean
 ```
 
@@ -119,3 +146,4 @@ Optional lint: `uv tool run ruff check moccarun.py tests` (not enforced by CI).
 ## License
 
 See [LICENSE](LICENSE) for details.
+test

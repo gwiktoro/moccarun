@@ -1,4 +1,4 @@
-.PHONY: install test sync clean setup-hooks
+.PHONY: install test sync clean
 
 install:
 	uv tool install --force .
@@ -8,9 +8,6 @@ test:
 
 sync:
 	uv sync --extra dev
-
-setup-hooks:
-	git config core.hooksPath .githooks
 
 clean:
 	rm -rf .venv/ .venv-dev/ __pycache__/ .pytest_cache/ .ruff_cache/

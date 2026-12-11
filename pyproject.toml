@@ -1,6 +1,10 @@
+[build-system]
+requires = ["setuptools>=61", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "moccarun"
-version = "2612070742"
+dynamic = ["version"]
 description = "MOCCA simulation runner for SLURM clusters"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -20,6 +24,9 @@ dev = [
 
 [tool.setuptools]
 py-modules = ["moccarun"]
+
+[tool.setuptools_scm]
+# version from git tags: <tag>.dev<commits>+g<sha>[.d<date>]; a dirty tree gets a local segment
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

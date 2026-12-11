@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
 
-__VERSION__ = "2612070742"
-
 import getpass
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import uuid
 from argparse import ArgumentParser, ArgumentTypeError, REMAINDER
 from functools import cache
+from importlib.metadata import PackageNotFoundError, version as dist_version
 from itertools import product
 from pathlib import Path
 
 from loguru import logger
 
+try:  # the installed distribution (setuptools-scm derives it from git tags)
+    __VERSION__ = dist_version("moccarun")
+except PackageNotFoundError:  # not installed: a plain source checkout
+    __VERSION__ = "unknown"
+
 # Code map: constants/errors -> helpers -> MOCCA discovery -> file editors ->
-# SLURM commands -> preparation/execution -> CLI parsing -> main().
+# SLURM commands -> standalone tools -> preparation/execution -> CLI parsing -> main().
 
 # Name of the MOCCA git repository (last component of a remote URL, e.g. .../mocca/mocca.git)
 MOCCA_REPO_NAME = "mocca"
@@ -575,6 +582,322 @@ def srun(job_name=None, extra=()) -> None:
     os.execvp(cmd[0], cmd)
 
 
+# STANDALONE TOOLS
+#
+# These modes run in the current directory and never touch the SLURM preparation
+# core. Each one is alone (only --squeue may be added) and is dispatched before
+# execute().
+
+
+def free_port(port: int) -> bool:
+    """True if nothing is listening on (or bound to) the local TCP port"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("", port))
+        except OSError:
+            return False
+    return True
+
+
+def port_in_use(port: int) -> bool:
+    """True if something is listening on localhost:port"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.1)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+GITLOG_FORMAT = (
+    "%C(yellow)%h%C(reset) %C(auto)%d%C(reset) %C(green)(%cd)%C(reset) %s %C(dim)- %an%C(reset)"
+)
+
+
+def gitlog(n: int = 20) -> int:
+    """--gitlog [N]: fetch all remotes and graph the last N commits from all of them"""
+    if n < 1:
+        raise MoccaError(f"--gitlog needs a positive number of commits, given {n}")
+    if run(["git", "fetch", "--all", "--prune"], capture_output=False).returncode != 0:
+        raise MoccaError("git fetch failed; cannot show the remote history")
+    log = run(
+        [
+            "git",
+            "log",
+            "--graph",
+            "--remotes",
+            "--author-date-order",
+            f"-n{n}",
+            "--date=relative",
+            f"--pretty=format:{GITLOG_FORMAT}",
+        ],
+        capture_output=False,
+    )
+    return log.returncode
+
+
+JUPYTER_PACKAGES = [
+    "jupyter",
+    "jupyterlab",
+    "jupyterlab-execute-time",
+    "jupyterlab-git",
+    "nbdime",
+    "tqdm",
+    "jupyter-ruff",
+    "jupyter-resource-usage",
+]
+
+
+def jupyterlab() -> int:
+    """--jupyterlab: start Jupyter Lab, installing it (and extensions) with uv if missing"""
+    if run(["uv", "run", "jupyter", "lab", "--version"]).returncode != 0:
+        logger.info(f"installing Jupyter Lab: uv add {' '.join(JUPYTER_PACKAGES)}")
+        if run(["uv", "add", *JUPYTER_PACKAGES], capture_output=False).returncode != 0:
+            raise MoccaError("uv add failed; Jupyter Lab was not installed")
+        setup_git = ["uv", "run", "nbdime", "config-git", "--enable"]
+        if run(setup_git, capture_output=True).returncode != 0:
+            raise MoccaError("nbdime config-git failed")
+    return run(
+        ["uv", "run", "jupyter", "lab", "--ResourceUseDisplay.track_cpu_percent=True"],
+        capture_output=False,
+    ).returncode
+
+
+def nodetunnel(argv: list[str]) -> int:
+    """--nodetunnel [LOCAL_PORT:]NODE:NODE_PORT [ssh options...]"""
+    if not argv:
+        raise MoccaError("--nodetunnel needs [LOCAL_PORT:]NODE:NODE_PORT")
+    spec, *ssh_args = argv
+    parts = spec.split(":")
+    if len(parts) == 3:
+        local_port, node, node_port = parts
+    elif len(parts) == 2:
+        node, node_port = parts
+        local_port = node_port
+    else:
+        raise MoccaError(
+            f"--nodetunnel usage: [LOCAL_PORT:]NODE:NODE_PORT [ssh options...], given {spec!r}"
+        )
+    try:
+        local_port, node_port = int(local_port), int(node_port)
+    except ValueError:
+        raise MoccaError(f"--nodetunnel: ports must be numbers: {spec!r}") from None
+    if not node:
+        raise MoccaError(f"--nodetunnel: no node in {spec!r}")
+    while not free_port(local_port):  # bump until the local port is free
+        local_port += 1
+    jump = os.environ.get("NODETUNNEL_JUMP", "chuck")
+    logger.info(f"localhost:{local_port} -> {node}:{node_port} (via {jump})")
+    cmd = [
+        "ssh",
+        "-N",
+        "-J",
+        jump,
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-L",
+        f"{local_port}:localhost:{node_port}",
+        *ssh_args,
+        node,
+    ]
+    return run(cmd, capture_output=False).returncode
+
+
+def nvr(host_spec: str) -> int:
+    """--nvr [user@]HOST[:PORT]: remote nvim in neovide through an ssh tunnel"""
+    host, port = host_spec, 6666
+    if ":" in host_spec:
+        host, _, port_str = host_spec.rpartition(":")
+        try:
+            port = int(port_str)
+        except ValueError:
+            raise MoccaError(f"--nvr: the port must be a number: {host_spec!r}") from None
+    if not host:
+        raise MoccaError("--nvr needs [user@]HOST[:PORT]")
+    local_port = port
+    while port_in_use(local_port):  # first free local port, counting up
+        local_port += 1
+    sock = os.path.join(tempfile.gettempdir(), f"nvr.{os.getpid()}.{uuid.uuid4().hex}")
+    master = [
+        "ssh",
+        "-f",
+        "-N",
+        "-M",
+        "-S",
+        sock,
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-L",
+        f"{local_port}:localhost:{port}",
+        host,
+    ]
+    if run(master, capture_output=False).returncode != 0:
+        raise MoccaError(f"--nvr: ssh tunnel to {host} failed")
+
+    def listening() -> bool:
+        check = ["ssh", "-S", sock, host, "bash", "-c", f": </dev/tcp/localhost/{port}"]
+        return run(check).returncode == 0
+
+    try:
+        if not listening():
+            raise MoccaError(f"--nvr: no nvim listening on {host}:{port}")
+        while listening():
+            rc = run(
+                ["neovide", f"--server=localhost:{local_port}", "--no-tabs"],
+                capture_output=False,
+            ).returncode
+            if rc != 0:
+                return rc
+        return 0
+    finally:
+        run(["ssh", "-S", sock, "-O", "exit", host])
+
+
+# MOCCA header type -> DuckDB type (all values fit in 64-bit columns)
+DUCKDB_TYPES = {"DOUBLE": "DOUBLE", "INTEGER": "BIGINT", "LONG": "BIGINT"}
+# a snapshot marker line is `n tphys outputId ###`: its 4th column is not a number
+MARKER_COLUMN = 4
+DUCKDB_STDIN = "/dev/stdin"
+# whitespace -> single tabs, no leading tab, line numbers (fast C tools, streamed)
+DUCKDB_PIPELINE = (
+    ["tr", "-s", " ", "\t"],
+    ["sed", "s/^\t//"],
+    ["nl", "-ba", "-w1", "-s\t"],
+)
+
+
+def read_mocca_header(path: Path) -> tuple[list[dict], int]:
+    """(columns, number of header lines) from the JSON comment header of a .dat file"""
+    lines = []
+    with open(path) as f:
+        for line in f:
+            if not line.startswith("#"):
+                break
+            lines.append(line[1:])
+    text = "".join(lines).strip()
+    try:
+        meta = json.loads(text)
+    except json.JSONDecodeError as e:
+        try:  # trailing garbage after the JSON list (same fix as moccalib)
+            meta = json.loads(text[: text.rindex("]") + 1])
+        except (ValueError, json.JSONDecodeError):
+            raise MoccaError(f"{path}: cannot parse the column header: {e}") from None
+    if not isinstance(meta, list) or not meta:
+        raise MoccaError(f"{path}: no MOCCA column header found")
+    return meta, len(lines)
+
+
+def duckdb_columns(meta: list[dict]) -> str:
+    """read_csv `columns` map: line number, then c1..cN with the header types"""
+    cols = ["'ln': 'BIGINT'"]
+    for i, col in enumerate(meta, 1):
+        typ = "VARCHAR" if i == MARKER_COLUMN else DUCKDB_TYPES.get(col["type"], "VARCHAR")
+        cols.append(f"'c{i}': '{typ}'")
+    return "{" + ", ".join(cols) + "}"
+
+
+def duckdb_csv(skip: int, meta: list[dict]) -> str:
+    """read_csv() over the piped, tab-separated data (header lines skipped)"""
+    return (
+        f"read_csv('{DUCKDB_STDIN}', auto_detect=false, delim='\t', quote='', header=false, "
+        f"null_padding=true, skip={skip}, columns={duckdb_columns(meta)})"
+    )
+
+
+def duckdb_select(meta: list[dict], alias: str = "") -> str:
+    """c1..cN as the MOCCA names (the marker column is cast back from VARCHAR)"""
+    prefix = f"{alias}." if alias else ""
+    exprs = []
+    for i, col in enumerate(meta, 1):
+        expr = f"{prefix}c{i}"
+        if i == MARKER_COLUMN:
+            expr = f"TRY_CAST({expr} AS {DUCKDB_TYPES.get(col['type'], 'VARCHAR')})"
+        exprs.append(f'{expr} AS "{col["name"]}"')
+    return ", ".join(exprs)
+
+
+def duckdb_system(meta: list[dict], skip: int) -> str:
+    """CREATE TABLE system: every row, named and typed"""
+    return f"CREATE TABLE system AS SELECT {duckdb_select(meta)} FROM {duckdb_csv(skip, meta)}"
+
+
+def snapshot_markers(path: Path, skip: int) -> list[tuple[int, float, int, int]]:
+    """(line, tsnap, nsnap, outputIdsnap) of every snapshot marker, from a fast grep pass"""
+    markers = []
+    for line in run(["grep", "-n", "###", str(path)]).stdout.decode().splitlines():
+        ln, _, rest = line.partition(":")
+        fields = rest.split()
+        if int(ln) <= skip or len(fields) < 4:
+            continue
+        markers.append((int(ln), float(fields[1]), int(fields[0]), int(fields[2])))
+    if not markers:
+        raise MoccaError(f"{path}: no snapshot markers found")
+    return markers
+
+
+def duckdb_snapshot(
+    meta: list[dict], skip: int, markers: list[tuple[int, float, int, int]]
+) -> str:
+    """CREATE VIEW snapshot: data rows tagged with their marker's tsnap/nsnap/outputIdsnap"""
+    values = ", ".join(
+        f"({ln}, {tsnap!r}, {nsnap}, {output_id})" for ln, tsnap, nsnap, output_id in markers
+    )
+    return (
+        "CREATE VIEW snapshot AS "
+        "SELECT m.tsnap AS tsnap, m.nsnap AS nsnap, m.outputIdsnap AS outputIdsnap, "
+        f"{duckdb_select(meta, 's')} "
+        f"FROM {duckdb_csv(skip, meta)} s "
+        f"ASOF JOIN (VALUES {values}) m(mrow, tsnap, nsnap, outputIdsnap) ON s.ln > m.mrow "
+        "WHERE s.c4 IS DISTINCT FROM '###'"
+    )
+
+
+def stream_into(path: Path, argv: list[str], sql: str) -> int:
+    """feed `path` through DUCKDB_PIPELINE into `argv -c sql`; returns its exit code"""
+    procs = []
+    with open(path, "rb") as source:
+        stdin = source
+        try:
+            for cmd in DUCKDB_PIPELINE:
+                proc = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE)
+                procs.append(proc)
+                stdin = proc.stdout
+            return subprocess.run([*argv, "-c", sql], stdin=stdin, check=False).returncode
+        finally:
+            for proc in procs:  # leftovers blocked on a pipe nobody read
+                proc.kill()
+                proc.wait()
+
+
+def duckdb_query(sql: str) -> int:
+    """--duckdb SQL: query system.dat/snapshot.dat of the current directory"""
+    if not sql.strip():
+        raise MoccaError("--duckdb needs a SQL query")
+    if shutil.which("duckdb") is None:
+        raise MoccaError(
+            "duckdb not found; install the DuckDB CLI: https://duckdb.org/docs/installation/"
+        )
+    system, snapshot = Path("system.dat"), Path("snapshot.dat")
+    if not system.is_file() and not snapshot.is_file():
+        raise MoccaError(f"no system.dat or snapshot.dat in {Path.cwd()}")
+
+    with tempfile.TemporaryDirectory(prefix="mrun-duckdb.") as tmp:
+        duck = ["duckdb", str(Path(tmp) / "data.duckdb")]
+        setup = []
+        if system.is_file():
+            meta, skip = read_mocca_header(system)
+            setup.append(duckdb_system(meta, skip))
+        snapshot_sql = None
+        # the marker pre-pass reads the whole snapshot: only do it if the query uses it
+        if snapshot.is_file() and re.search(r"\bsnapshot\b", sql, re.IGNORECASE):
+            meta, skip = read_mocca_header(snapshot)
+            snapshot_sql = duckdb_snapshot(meta, skip, snapshot_markers(snapshot, skip))
+
+        if snapshot_sql is None:  # system.dat only: one process, one stream
+            return stream_into(system, duck, ";\n".join([*setup, sql]))
+        # system.dat is small: load it first, then stream snapshot.dat with the query
+        if setup and (rc := stream_into(system, duck, ";\n".join(setup))) != 0:
+            return rc
+        return stream_into(snapshot, duck, f"{snapshot_sql};\n{sql}")
+
+
 def prepare_inputs(path: Path, ref_dir, get_src):
     """Put mocca.ini and mocca.slurm (and *_nbody.dat from `ref_dir`) in the simulation dir
 
@@ -921,6 +1244,46 @@ VERSION: {__VERSION__}
         help="Clean simulation files. 'outputs' (default): keep mocca, mocca.ini, mocca.slurm, binary_nbody.dat, single_nbody.dat; 'all': keep only mocca.ini, mocca.slurm",
     )
 
+    # STANDALONE TOOLS (each runs alone, in the current directory; only --squeue may be added)
+    parser.add_argument(
+        "--gitlog",
+        nargs="?",
+        const=20,
+        type=int,
+        default=None,
+        metavar="N",
+        help="fetch all remotes and show the last N commits from all of them as a graph "
+        "(default 20)",
+    )
+    parser.add_argument(
+        "--jupyterlab",
+        action="store_true",
+        help="start Jupyter Lab (installs it and its extensions with uv if missing)",
+    )
+    parser.add_argument(
+        "--nodetunnel",
+        nargs=REMAINDER,
+        default=None,
+        metavar="ARG",
+        help="ssh tunnel to a cluster node: [LOCAL_PORT:]NODE:NODE_PORT [ssh options...]; "
+        "jump host from NODETUNNEL_JUMP (default chuck); must be last",
+    )
+    parser.add_argument(
+        "--nvr",
+        type=str,
+        default=None,
+        metavar="HOST[:PORT]",
+        help="open a remote nvim in neovide through an ssh tunnel (port default 6666)",
+    )
+    parser.add_argument(
+        "--duckdb",
+        type=str,
+        default=None,
+        metavar="SQL",
+        help="run SQL on system.dat/snapshot.dat of the current directory "
+        "(views: system, snapshot with tsnap, nsnap, outputIdsnap)",
+    )
+
     # MISC
     parser.add_argument("--version", action="store_true", help="show version and exit")
     parser.add_argument(
@@ -1078,6 +1441,31 @@ def execute_srun(args) -> int:
     return 0  # not reached: srun replaces this process
 
 
+STANDALONE_MODES = ("gitlog", "jupyterlab", "nodetunnel", "nvr", "duckdb")
+
+
+def execute_standalone(args) -> int | None:
+    """Run a standalone tool mode, if one was given; --squeue may be added to it"""
+    mode = next((m for m in STANDALONE_MODES if getattr(args, m) not in (None, False)), None)
+    if mode is None:
+        return None
+    option = "--" + OPTION_NAMES.get(mode, mode.replace("_", "-"))
+    if args.paths:
+        raise MoccaError(f"{option} runs in the current directory and takes no paths")
+    if others := other_options(args, BASE_ALLOWED | {mode, "squeue"}):
+        raise MoccaError(f"{option} cannot be combined with {', '.join(others)}")
+    rc = {
+        "gitlog": lambda: gitlog(args.gitlog),
+        "jupyterlab": jupyterlab,
+        "nodetunnel": lambda: nodetunnel(args.nodetunnel),
+        "nvr": lambda: nvr(args.nvr),
+        "duckdb": lambda: duckdb_query(args.duckdb),
+    }[mode]()
+    if args.squeue:
+        squeue()
+    return rc
+
+
 def execute(args) -> int:
     """Run the requested actions: --srun alone, or simulations and finally --squeue"""
     if args.srun is not None:
@@ -1223,6 +1611,8 @@ def main(argv=None) -> int:
 
     logger.debug(f"{args=}")
     try:
+        if (rc := execute_standalone(args)) is not None:
+            return rc
         return execute(args)
     except MoccaError as e:
         logger.error(e)

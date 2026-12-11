@@ -1,29 +1,21 @@
 import re
-import tomllib
-from pathlib import Path
+from importlib.metadata import version
+
+import moccarun
 
 
-class TestVersionConsistency:
-    """Tests for version consistency between pyproject.toml and code."""
+class TestVersion:
+    """The version is the installed distribution's (setuptools-scm derives it from git)."""
 
-    def test_version_matches_pyproject(self):
-        """__VERSION__ should match version in pyproject.toml."""
-        # Read pyproject.toml
-        pyproject = Path(__file__).parent.parent / "pyproject.toml"
-        with open(pyproject, "rb") as f:
-            toml_version = tomllib.load(f)["project"]["version"]
+    def test_version_comes_from_the_installed_distribution(self):
+        assert moccarun.__VERSION__ == version("moccarun")
 
-        # Read code version
-        from moccarun import __VERSION__
-
-        assert __VERSION__ == toml_version, (
-            f"Version mismatch: __VERSION__={__VERSION__}, pyproject.toml={toml_version}"
+    def test_version_is_pep440_like(self):
+        # e.g. 0.1.0.dev3+g1a2b3c4 or 0.1.0.dev3+g1a2b3c4.d20261210 (dirty tree)
+        assert re.fullmatch(
+            r"\d+(\.\d+)*(\.(dev|post)\d+)?(\+[a-zA-Z0-9.]+)?", moccarun.__VERSION__
         )
 
-    def test_version_format(self):
-        """Version should be a 10-digit YYMMDDHHMM timestamp."""
-        from moccarun import __VERSION__
-
-        assert re.fullmatch(r"\d{10}", __VERSION__), (
-            f"Version '{__VERSION__}' should be a 10-digit YYMMDDHHMM timestamp"
-        )
+    def test_cli_prints_version(self, capsys):
+        assert moccarun.main(["--version"]) == 0
+        assert capsys.readouterr().out.strip() == f"mrun {moccarun.__VERSION__}"
