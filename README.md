@@ -75,7 +75,7 @@ mrun --gitlog 10                        # graph the last 10 commits from all rem
 mrun --jupyterlab                       # start Jupyter Lab (installed with uv if missing)
 mrun --nodetunnel 8888:chuck-13:8888     # ssh -L 8888:localhost:8888 (via $NODETUNNEL_JUMP)
 mrun --nvr me@chuck:6666                 # remote nvim in neovide through an ssh tunnel
-mrun --duckdb "SELECT tsnap, count(*) FROM snapshot GROUP BY ALL"   # in a sim dir
+mrun --sql "SELECT tsnap, count(*) FROM snapshot GROUP BY ALL"   # in a sim dir
 ```
 
 ## Key Features
@@ -107,16 +107,16 @@ directory.
 | `--gitlog [N]` | `git fetch --all --prune`, then a graph of the last N (default 20) commits from all remotes |
 | `--jupyterlab` | starts Jupyter Lab; if it is missing, `uv add` of Jupyter Lab + extensions and `nbdime config-git --enable` first |
 | `--nodetunnel [L:]NODE:P [ssh args...]` | port forward to a cluster node (`ssh -N -J $NODETUNNEL_JUMP ...`, jump host default `chuck`); the local port is bumped until free; must be last |
-| `--nvr HOST[:PORT]` | tunnels to a remote nvim (`--listen`, default port 6666) and opens neovide on it |
-| `--duckdb SQL` | runs SQL on `system.dat` / `snapshot.dat` of the current simulation directory |
+| `--nvr [HOST][:PORT]` | tunnels to a remote nvim (`--listen`, default port 6666) and opens neovide on it; host defaults to `localhost`, a bare value is the port |
+| `--sql SQL` | runs SQL on `system.dat` / `snapshot.dat` of the current simulation directory |
 
-`--duckdb` (needs the DuckDB CLI) exposes two views built on the fly from the files'
+`--sql` (needs the DuckDB CLI) exposes two views built on the fly from the files'
 own JSON headers: `system` and `snapshot`. In `snapshot`, every row carries its
 marker values `tsnap`, `nsnap` and `outputIdsnap`. The data is streamed through
-`tr`/`sed`/`nl` into DuckDB, so nothing is loaded into memory: a query scans the
+`tr`/`sed`/`awk` into DuckDB, so nothing is loaded into memory: a query scans the
 file once, but only the columns it references are parsed. For repeated slice
 queries, materialize once:
-`mrun --duckdb "COPY (SELECT * FROM snapshot) TO 'snapshot.parquet'"` and query
+`mrun --sql "COPY (SELECT * FROM snapshot) TO 'snapshot.parquet'"` and query
 the Parquet file afterwards.
 
 ## Email
@@ -146,4 +146,5 @@ Optional lint: `uv tool run ruff check moccarun.py tests` (not enforced by CI).
 ## License
 
 See [LICENSE](LICENSE) for details.
+test
 test

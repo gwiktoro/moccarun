@@ -648,16 +648,17 @@ JUPYTER_PACKAGES = [
 def jupyterlab() -> int:
     """--jupyterlab: start Jupyter Lab, installing it (and extensions) with uv if missing"""
     if run(["uv", "run", "jupyter", "lab", "--version"]).returncode != 0:
-        logger.info(f"installing Jupyter Lab: uv add {' '.join(JUPYTER_PACKAGES)}")
-        if run(["uv", "add", *JUPYTER_PACKAGES], capture_output=False).returncode != 0:
+        install = ["uv", "add", *JUPYTER_PACKAGES]
+        logger.info(f"running: {' '.join(install)}")
+        if run(install, capture_output=False).returncode != 0:
             raise MoccaError("uv add failed; Jupyter Lab was not installed")
         setup_git = ["uv", "run", "nbdime", "config-git", "--enable"]
+        logger.info(f"running: {' '.join(setup_git)}")
         if run(setup_git, capture_output=True).returncode != 0:
             raise MoccaError("nbdime config-git failed")
-    return run(
-        ["uv", "run", "jupyter", "lab", "--ResourceUseDisplay.track_cpu_percent=True"],
-        capture_output=False,
-    ).returncode
+    start = ["uv", "run", "jupyter", "lab", "--ResourceUseDisplay.track_cpu_percent=True"]
+    logger.info(f"running: {' '.join(start)}")
+    return run(start, capture_output=False).returncode
 
 
 def nodetunnel(argv: list[str]) -> int:
@@ -700,17 +701,16 @@ def nodetunnel(argv: list[str]) -> int:
     return run(cmd, capture_output=False).returncode
 
 
-def nvr(host_spec: str) -> int:
-    """--nvr [user@]HOST[:PORT]: remote nvim in neovide through an ssh tunnel"""
-    host, port = host_spec, 6666
+def nvr(host_spec: str = "6666") -> int:
+    """--nvr [user@]HOST[:PORT] or PORT: remote nvim in neovide through an ssh tunnel"""
+    host, port_str = "localhost", host_spec  # a bare value is the port, not the host
     if ":" in host_spec:
         host, _, port_str = host_spec.rpartition(":")
-        try:
-            port = int(port_str)
-        except ValueError:
-            raise MoccaError(f"--nvr: the port must be a number: {host_spec!r}") from None
-    if not host:
-        raise MoccaError("--nvr needs [user@]HOST[:PORT]")
+        host = host or "localhost"
+    try:
+        port = int(port_str)
+    except ValueError:
+        raise MoccaError(f"--nvr: the port must be a number: {host_spec!r}") from None
     local_port = port
     while port_in_use(local_port):  # first free local port, counting up
         local_port += 1
@@ -752,14 +752,15 @@ def nvr(host_spec: str) -> int:
 
 # MOCCA header type -> DuckDB type (all values fit in 64-bit columns)
 DUCKDB_TYPES = {"DOUBLE": "DOUBLE", "INTEGER": "BIGINT", "LONG": "BIGINT"}
-# a snapshot marker line is `n tphys outputId ###`: its 4th column is not a number
-MARKER_COLUMN = 4
 DUCKDB_STDIN = "/dev/stdin"
-# whitespace -> single tabs, no leading tab, line numbers (fast C tools, streamed)
-DUCKDB_PIPELINE = (
-    ["tr", "-s", " ", "\t"],
-    ["sed", "s/^\t//"],
-    ["nl", "-ba", "-w1", "-s\t"],
+# whitespace -> single tabs, no leading tab (fast C tools, streamed)
+DUCKDB_PIPELINE = (["tr", "-s", " ", "\t"], ["sed", "s/^\t//"])
+# A snapshot marker line (`n tphys outputId ###`) becomes tsnap/nsnap/outputIdsnap
+# columns of the rows that follow it. H is the header line count (passed through
+# untouched, read_csv skips it).
+SNAPSHOT_TAGGER = (
+    'BEGIN{OFS="\t"; seen=0} NR<=H {print; next} '
+    'index($0,"###"){ts=$2;ns=$1;oid=$3;seen=1;next} seen {print ts,ns,oid,$0}'
 )
 
 
@@ -784,33 +785,26 @@ def read_mocca_header(path: Path) -> tuple[list[dict], int]:
     return meta, len(lines)
 
 
-def duckdb_columns(meta: list[dict]) -> str:
-    """read_csv `columns` map: line number, then c1..cN with the header types"""
-    cols = ["'ln': 'BIGINT'"]
-    for i, col in enumerate(meta, 1):
-        typ = "VARCHAR" if i == MARKER_COLUMN else DUCKDB_TYPES.get(col["type"], "VARCHAR")
-        cols.append(f"'c{i}': '{typ}'")
+def duckdb_columns(meta: list[dict], markers: bool = False) -> str:
+    """read_csv `columns` map: c1..cN with the header types (+ the marker columns)"""
+    cols = ["'tsnap': 'DOUBLE'", "'nsnap': 'BIGINT'", "'outputIdsnap': 'BIGINT'"] if markers else []
+    cols += [
+        f"'c{i}': '{DUCKDB_TYPES.get(col['type'], 'VARCHAR')}'" for i, col in enumerate(meta, 1)
+    ]
     return "{" + ", ".join(cols) + "}"
 
 
-def duckdb_csv(skip: int, meta: list[dict]) -> str:
+def duckdb_csv(skip: int, meta: list[dict], markers: bool = False) -> str:
     """read_csv() over the piped, tab-separated data (header lines skipped)"""
     return (
         f"read_csv('{DUCKDB_STDIN}', auto_detect=false, delim='\t', quote='', header=false, "
-        f"null_padding=true, skip={skip}, columns={duckdb_columns(meta)})"
+        f"null_padding=true, skip={skip}, columns={duckdb_columns(meta, markers)})"
     )
 
 
-def duckdb_select(meta: list[dict], alias: str = "") -> str:
-    """c1..cN as the MOCCA names (the marker column is cast back from VARCHAR)"""
-    prefix = f"{alias}." if alias else ""
-    exprs = []
-    for i, col in enumerate(meta, 1):
-        expr = f"{prefix}c{i}"
-        if i == MARKER_COLUMN:
-            expr = f"TRY_CAST({expr} AS {DUCKDB_TYPES.get(col['type'], 'VARCHAR')})"
-        exprs.append(f'{expr} AS "{col["name"]}"')
-    return ", ".join(exprs)
+def duckdb_select(meta: list[dict]) -> str:
+    """c1..cN as the MOCCA column names"""
+    return ", ".join(f'c{i} AS "{col["name"]}"' for i, col in enumerate(meta, 1))
 
 
 def duckdb_system(meta: list[dict], skip: int) -> str:
@@ -818,58 +812,38 @@ def duckdb_system(meta: list[dict], skip: int) -> str:
     return f"CREATE TABLE system AS SELECT {duckdb_select(meta)} FROM {duckdb_csv(skip, meta)}"
 
 
-def snapshot_markers(path: Path, skip: int) -> list[tuple[int, float, int, int]]:
-    """(line, tsnap, nsnap, outputIdsnap) of every snapshot marker, from a fast grep pass"""
-    markers = []
-    for line in run(["grep", "-n", "###", str(path)]).stdout.decode().splitlines():
-        ln, _, rest = line.partition(":")
-        fields = rest.split()
-        if int(ln) <= skip or len(fields) < 4:
-            continue
-        markers.append((int(ln), float(fields[1]), int(fields[0]), int(fields[2])))
-    if not markers:
-        raise MoccaError(f"{path}: no snapshot markers found")
-    return markers
-
-
-def duckdb_snapshot(
-    meta: list[dict], skip: int, markers: list[tuple[int, float, int, int]]
-) -> str:
-    """CREATE VIEW snapshot: data rows tagged with their marker's tsnap/nsnap/outputIdsnap"""
-    values = ", ".join(
-        f"({ln}, {tsnap!r}, {nsnap}, {output_id})" for ln, tsnap, nsnap, output_id in markers
-    )
+def duckdb_snapshot(meta: list[dict], skip: int) -> str:
+    """CREATE VIEW snapshot: rows tagged with their marker's tsnap/nsnap/outputIdsnap"""
     return (
-        "CREATE VIEW snapshot AS "
-        "SELECT m.tsnap AS tsnap, m.nsnap AS nsnap, m.outputIdsnap AS outputIdsnap, "
-        f"{duckdb_select(meta, 's')} "
-        f"FROM {duckdb_csv(skip, meta)} s "
-        f"ASOF JOIN (VALUES {values}) m(mrow, tsnap, nsnap, outputIdsnap) ON s.ln > m.mrow "
-        "WHERE s.c4 IS DISTINCT FROM '###'"
+        "CREATE VIEW snapshot AS SELECT tsnap, nsnap, outputIdsnap, "
+        f"{duckdb_select(meta)} FROM {duckdb_csv(skip, meta, markers=True)}"
     )
 
 
-def stream_into(path: Path, argv: list[str], sql: str) -> int:
-    """feed `path` through DUCKDB_PIPELINE into `argv -c sql`; returns its exit code"""
+def stream_into(path: Path, argv: list[str], sql: str, pipeline=DUCKDB_PIPELINE) -> int:
+    """feed `path` through `pipeline` into `argv -c sql`; returns its exit code"""
     procs = []
     with open(path, "rb") as source:
         stdin = source
         try:
-            for cmd in DUCKDB_PIPELINE:
+            for cmd in pipeline:
                 proc = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE)
                 procs.append(proc)
                 stdin = proc.stdout
-            return subprocess.run([*argv, "-c", sql], stdin=stdin, check=False).returncode
+            rc = subprocess.run([*argv, "-c", sql], stdin=stdin, check=False).returncode
         finally:
             for proc in procs:  # leftovers blocked on a pipe nobody read
                 proc.kill()
                 proc.wait()
+    if rc != 0:
+        logger.error(f"duckdb exited with code {rc}" + (" (killed?)" if rc < 0 else ""))
+    return rc
 
 
-def duckdb_query(sql: str) -> int:
-    """--duckdb SQL: query system.dat/snapshot.dat of the current directory"""
+def run_sql(sql: str) -> int:
+    """--sql SQL: query system.dat/snapshot.dat of the current directory"""
     if not sql.strip():
-        raise MoccaError("--duckdb needs a SQL query")
+        raise MoccaError("--sql needs a SQL query")
     if shutil.which("duckdb") is None:
         raise MoccaError(
             "duckdb not found; install the DuckDB CLI: https://duckdb.org/docs/installation/"
@@ -885,17 +859,19 @@ def duckdb_query(sql: str) -> int:
             meta, skip = read_mocca_header(system)
             setup.append(duckdb_system(meta, skip))
         snapshot_sql = None
-        # the marker pre-pass reads the whole snapshot: only do it if the query uses it
+        snapshot_pipeline = DUCKDB_PIPELINE
+        # only stream the snapshot if the query uses it
         if snapshot.is_file() and re.search(r"\bsnapshot\b", sql, re.IGNORECASE):
             meta, skip = read_mocca_header(snapshot)
-            snapshot_sql = duckdb_snapshot(meta, skip, snapshot_markers(snapshot, skip))
+            snapshot_sql = duckdb_snapshot(meta, skip)
+            snapshot_pipeline = (*DUCKDB_PIPELINE, ["awk", "-v", f"H={skip}", SNAPSHOT_TAGGER])
 
         if snapshot_sql is None:  # system.dat only: one process, one stream
             return stream_into(system, duck, ";\n".join([*setup, sql]))
         # system.dat is small: load it first, then stream snapshot.dat with the query
         if setup and (rc := stream_into(system, duck, ";\n".join(setup))) != 0:
             return rc
-        return stream_into(snapshot, duck, f"{snapshot_sql};\n{sql}")
+        return stream_into(snapshot, duck, f"{snapshot_sql};\n{sql}", snapshot_pipeline)
 
 
 def prepare_inputs(path: Path, ref_dir, get_src):
@@ -1270,13 +1246,16 @@ VERSION: {__VERSION__}
     )
     parser.add_argument(
         "--nvr",
+        nargs="?",
+        const="6666",
         type=str,
         default=None,
-        metavar="HOST[:PORT]",
-        help="open a remote nvim in neovide through an ssh tunnel (port default 6666)",
+        metavar="[HOST][:PORT]",
+        help="open a remote nvim in neovide through an ssh tunnel; a bare value is "
+        "the port (default 6666) and the host defaults to localhost",
     )
     parser.add_argument(
-        "--duckdb",
+        "--sql",
         type=str,
         default=None,
         metavar="SQL",
@@ -1441,7 +1420,7 @@ def execute_srun(args) -> int:
     return 0  # not reached: srun replaces this process
 
 
-STANDALONE_MODES = ("gitlog", "jupyterlab", "nodetunnel", "nvr", "duckdb")
+STANDALONE_MODES = ("gitlog", "jupyterlab", "nodetunnel", "nvr", "sql")
 
 
 def execute_standalone(args) -> int | None:
@@ -1459,7 +1438,7 @@ def execute_standalone(args) -> int | None:
         "jupyterlab": jupyterlab,
         "nodetunnel": lambda: nodetunnel(args.nodetunnel),
         "nvr": lambda: nvr(args.nvr),
-        "duckdb": lambda: duckdb_query(args.duckdb),
+        "sql": lambda: run_sql(args.sql),
     }[mode]()
     if args.squeue:
         squeue()

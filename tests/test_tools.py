@@ -1,4 +1,4 @@
-"""Standalone tool modes: --gitlog, --jupyterlab, --nodetunnel, --nvr, --duckdb."""
+"""Standalone tool modes: --gitlog, --jupyterlab, --nodetunnel, --nvr, --sql."""
 
 import json
 import shutil
@@ -44,8 +44,8 @@ class TestParseArgs:
     def test_nvr(self):
         assert parse_args(["--nvr", "me@chuck:6667"]).nvr == "me@chuck:6667"
 
-    def test_duckdb(self):
-        assert parse_args(["--duckdb", "SELECT 1"]).duckdb == "SELECT 1"
+    def test_sql(self):
+        assert parse_args(["--sql", "SELECT 1"]).sql == "SELECT 1"
 
 
 class TestStandaloneDispatch:
@@ -95,7 +95,7 @@ class TestJupyterlab:
             ["uv", "run", "jupyter", "lab", "--ResourceUseDisplay.track_cpu_percent=True"],
         ]
 
-    def test_installs_when_missing(self, monkeypatch):
+    def test_installs_when_missing(self, monkeypatch, log):
         calls = []
 
         def run(cmd, **kwargs):
@@ -109,6 +109,9 @@ class TestJupyterlab:
         assert set(moccarun.JUPYTER_PACKAGES) <= set(calls[1])
         assert ["uv", "run", "nbdime", "config-git", "--enable"] in calls
         assert calls[-1][:4] == ["uv", "run", "jupyter", "lab"]
+        assert has(log, "INFO", "running: uv add")
+        assert has(log, "INFO", "running: uv run nbdime")
+        assert has(log, "INFO", "running: uv run jupyter lab")
 
 
 class TestNodetunnel:
@@ -173,11 +176,41 @@ class TestNvr:
 
         monkeypatch.setattr(moccarun, "port_in_use", lambda port: port == 6666)
         monkeypatch.setattr(moccarun, "run", run)
-        assert moccarun.main(["--nvr", "chuck"]) == 0
+        assert moccarun.main(["--nvr", "chuck:6666"]) == 0
         master = next(c for c in calls if c[:2] == ["ssh", "-f"])
         assert master[master.index("-L") + 1] == "6667:localhost:6666"
         assert ["neovide", "--server=localhost:6667", "--no-tabs"] in calls
         assert calls[-1][-3:] == ["-O", "exit", "chuck"] and calls[-1][1] == "-S"
+
+    def _quiet_run(self, calls):
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1 if "bash" in cmd else 0, b"", b"")
+
+        return run
+
+    def test_bare_value_is_a_port_and_host_defaults_to_localhost(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(moccarun, "port_in_use", lambda port: False)
+        monkeypatch.setattr(moccarun, "run", self._quiet_run(calls))
+        assert moccarun.main(["--nvr", "7777"]) == 1  # nothing listening
+        master = next(c for c in calls if c[:2] == ["ssh", "-f"])
+        assert master[master.index("-L") + 1] == "7777:localhost:7777"
+        assert master[-1] == "localhost"
+
+    def test_no_value_defaults_to_localhost_6666(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(moccarun, "port_in_use", lambda port: False)
+        monkeypatch.setattr(moccarun, "run", self._quiet_run(calls))
+        assert moccarun.main(["--nvr"]) == 1
+        master = next(c for c in calls if c[:2] == ["ssh", "-f"])
+        assert master[master.index("-L") + 1] == "6666:localhost:6666"
+        assert master[-1] == "localhost"
+
+    def test_bad_port(self, monkeypatch, log):
+        stub_run(monkeypatch)
+        assert moccarun.main(["--nvr", "chuck"]) == 1
+        assert has(log, "ERROR", "port must be a number")
 
     def test_no_nvim_listening(self, monkeypatch, log):
         def run(cmd, **kwargs):
@@ -185,7 +218,7 @@ class TestNvr:
 
         monkeypatch.setattr(moccarun, "port_in_use", lambda port: False)
         monkeypatch.setattr(moccarun, "run", run)
-        assert moccarun.main(["--nvr", "chuck"]) == 1
+        assert moccarun.main(["--nvr", "chuck:6666"]) == 1
         assert has(log, "ERROR", "no nvim listening")
 
 
@@ -227,36 +260,30 @@ class TestDuckdbSql:
         sql = moccarun.duckdb_system(META, 5)
         assert sql.startswith("CREATE TABLE system AS SELECT")
         assert '"im"' in sql and "skip=5" in sql
-        assert "'ln': 'BIGINT'" in sql and "'c4': 'VARCHAR'" in sql
+        assert "'ln'" not in sql and "'tsnap'" not in sql
 
     def test_snapshot_sql(self):
-        sql = moccarun.duckdb_snapshot(META, 1, [(2, 0.5, 10, 7)])
-        assert "m.tsnap AS tsnap" in sql
-        assert "m.nsnap AS nsnap" in sql
-        assert "m.outputIdsnap AS outputIdsnap" in sql
-        assert "ASOF JOIN (VALUES (2, 0.5, 10, 7))" in sql
-        assert "IS DISTINCT FROM '###'" in sql
+        sql = moccarun.duckdb_snapshot(META, 1)
+        assert sql.startswith("CREATE VIEW snapshot AS SELECT tsnap, nsnap, outputIdsnap")
+        assert "'tsnap': 'DOUBLE'" in sql
+        assert "'nsnap': 'BIGINT'" in sql and "'outputIdsnap': 'BIGINT'" in sql
+        assert "skip=1" in sql
 
-    def test_markers(self, tmp_path):
-        path = tmp_path / "snapshot.dat"
-        write_dat(
-            path,
-            META,
-            [
-                "  2 0.5 7 ###",
-                "  1 2.0 3.0 4.0",
-                "  2 2.1 3.1 4.1",
-                "  3 1.5 8 ###",
-                "  3 2.2 3.2 4.2",
-            ],
-        )
-        assert moccarun.snapshot_markers(path, 1) == [(2, 0.5, 2, 7), (5, 1.5, 3, 8)]
-
-    def test_no_markers(self, tmp_path):
-        path = tmp_path / "snapshot.dat"
-        write_dat(path, META, ["  1 2.0 3.0 4.0"])
-        with pytest.raises(moccarun.MoccaError, match="no snapshot markers"):
-            moccarun.snapshot_markers(path, 1)
+    def test_tagger(self):
+        lines = "#header\n2 0.5 7 ###\n1 2.0 3.0 4.0\n2 2.1 3.1 4.1\n3 1.5 8 ###\n3 2.2 3.2 4.2\n"
+        out = subprocess.run(
+            ["awk", "-v", "H=1", moccarun.SNAPSHOT_TAGGER],
+            input=lines,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        assert out.splitlines() == [
+            "#header",
+            "0.5\t2\t7\t1 2.0 3.0 4.0",
+            "0.5\t2\t7\t2 2.1 3.1 4.1",
+            "1.5\t3\t8\t3 2.2 3.2 4.2",
+        ]
 
 
 @pytest.mark.skipif(shutil.which("duckdb") is None, reason="DuckDB CLI not installed")
@@ -264,7 +291,7 @@ class TestDuckdbQuery:
     def test_system(self, tmp_path, monkeypatch, capfd):
         write_dat(tmp_path / "system.dat", META, ["  1 2.0 3.0 4.0", "  2 2.5 3.5 4.5"])
         monkeypatch.chdir(tmp_path)
-        assert moccarun.main(["--duckdb", "SELECT im, r FROM system ORDER BY im"]) == 0
+        assert moccarun.main(["--sql", "SELECT im, r FROM system ORDER BY im"]) == 0
         out = capfd.readouterr().out
         assert "2.5" in out
 
@@ -276,7 +303,7 @@ class TestDuckdbQuery:
         )
         monkeypatch.chdir(tmp_path)
         sql = "SELECT tsnap, nsnap, outputIdsnap, count(*) AS rows FROM snapshot GROUP BY ALL ORDER BY tsnap"
-        assert moccarun.main(["--duckdb", sql]) == 0
+        assert moccarun.main(["--sql", sql]) == 0
         out = capfd.readouterr().out
         assert "0.5" in out and "1.5" in out and "7" in out and "8" in out
 
@@ -285,11 +312,11 @@ class TestDuckdbQuery:
         write_dat(tmp_path / "snapshot.dat", META, ["  1 0.5 7 ###", "  3 2.0 3.0 4.0"])
         monkeypatch.chdir(tmp_path)
         sql = "SELECT (SELECT count(*) FROM system) AS n_sys, (SELECT count(*) FROM snapshot) AS n_snap"
-        assert moccarun.main(["--duckdb", sql]) == 0
+        assert moccarun.main(["--sql", sql]) == 0
         out = capfd.readouterr().out
         assert "2" in out and "1" in out
 
     def test_no_data_files(self, tmp_path, monkeypatch, log):
         monkeypatch.chdir(tmp_path)
-        assert moccarun.main(["--duckdb", "SELECT 1"]) == 1
+        assert moccarun.main(["--sql", "SELECT 1"]) == 1
         assert has(log, "ERROR", "no system.dat or snapshot.dat")
