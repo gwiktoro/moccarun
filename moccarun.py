@@ -10,7 +10,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import uuid
 from argparse import ArgumentParser, ArgumentTypeError, REMAINDER
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version as dist_version
@@ -599,13 +598,6 @@ def free_port(port: int) -> bool:
     return True
 
 
-def port_in_use(port: int) -> bool:
-    """True if something is listening on localhost:port"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.1)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
-
-
 GITLOG_FORMAT = (
     "%C(yellow)%h%C(reset) %C(auto)%d%C(reset) %C(green)(%cd)%C(reset) %s %C(dim)- %an%C(reset)"
 )
@@ -702,52 +694,15 @@ def nodetunnel(argv: list[str]) -> int:
 
 
 def nvr(host_spec: str = "6666") -> int:
-    """--nvr [user@]HOST[:PORT] or PORT: remote nvim in neovide through an ssh tunnel"""
-    host, port_str = "localhost", host_spec  # a bare value is the port, not the host
+    """--nvr [HOST:][PORT]: open nvim in neovide (default localhost:6666); bare value is PORT."""
+    host, port = "localhost", host_spec  # no colon => port
     if ":" in host_spec:
-        host, _, port_str = host_spec.rpartition(":")
+        host, _, port = host_spec.rpartition(":")
         host = host or "localhost"
-    try:
-        port = int(port_str)
-    except ValueError:
-        raise MoccaError(f"--nvr: the port must be a number: {host_spec!r}") from None
-    local_port = port
-    while port_in_use(local_port):  # first free local port, counting up
-        local_port += 1
-    sock = os.path.join(tempfile.gettempdir(), f"nvr.{os.getpid()}.{uuid.uuid4().hex}")
-    master = [
-        "ssh",
-        "-f",
-        "-N",
-        "-M",
-        "-S",
-        sock,
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-L",
-        f"{local_port}:localhost:{port}",
-        host,
-    ]
-    if run(master, capture_output=False).returncode != 0:
-        raise MoccaError(f"--nvr: ssh tunnel to {host} failed")
-
-    def listening() -> bool:
-        check = ["ssh", "-S", sock, host, "bash", "-c", f": </dev/tcp/localhost/{port}"]
-        return run(check).returncode == 0
-
-    try:
-        if not listening():
-            raise MoccaError(f"--nvr: no nvim listening on {host}:{port}")
-        while listening():
-            rc = run(
-                ["neovide", f"--server=localhost:{local_port}", "--no-tabs"],
-                capture_output=False,
-            ).returncode
-            if rc != 0:
-                return rc
-        return 0
-    finally:
-        run(["ssh", "-S", sock, "-O", "exit", host])
+        port = port or "6666"
+    if not port.isdigit():
+        raise MoccaError(f"--nvr: the port must be a number: {host_spec!r}")
+    return run(["neovide", f"--server={host}:{port}", "--no-tabs"], capture_output=False).returncode
 
 
 # MOCCA header type -> DuckDB type (all values fit in 64-bit columns)
@@ -1250,9 +1205,9 @@ VERSION: {__VERSION__}
         const="6666",
         type=str,
         default=None,
-        metavar="[HOST][:PORT]",
-        help="open a remote nvim in neovide through an ssh tunnel; a bare value is "
-        "the port (default 6666) and the host defaults to localhost",
+        metavar="[HOST:][PORT]",
+        help="open nvim in neovide (--server HOST:PORT); no colon means PORT "
+        "(default localhost:6666)",
     )
     parser.add_argument(
         "--sql",

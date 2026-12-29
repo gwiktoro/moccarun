@@ -74,7 +74,7 @@ mrun path/to/simulation --srun -w chuck-13 --mem-per-cpu=16GB
 mrun --gitlog 10                        # graph the last 10 commits from all remotes
 mrun --jupyterlab                       # start Jupyter Lab (installed with uv if missing)
 mrun --nodetunnel 8888:chuck-13:8888     # ssh -L 8888:localhost:8888 (via $NODETUNNEL_JUMP)
-mrun --nvr me@chuck:6666                 # remote nvim in neovide through an ssh tunnel
+mrun --nvr chuck:6666                    # open nvim in neovide (--server chuck:6666); bare value is port
 mrun --sql "SELECT tsnap, count(*) FROM snapshot GROUP BY ALL"   # in a sim dir
 ```
 
@@ -107,7 +107,7 @@ directory.
 | `--gitlog [N]` | `git fetch --all --prune`, then a graph of the last N (default 20) commits from all remotes |
 | `--jupyterlab` | starts Jupyter Lab; if it is missing, `uv add` of Jupyter Lab + extensions and `nbdime config-git --enable` first |
 | `--nodetunnel [L:]NODE:P [ssh args...]` | port forward to a cluster node (`ssh -N -J $NODETUNNEL_JUMP ...`, jump host default `chuck`); the local port is bumped until free; must be last |
-| `--nvr [HOST][:PORT]` | tunnels to a remote nvim (`--listen`, default port 6666) and opens neovide on it; host defaults to `localhost`, a bare value is the port |
+| `--nvr [HOST:][PORT]` | opens nvim in neovide (`--server HOST:PORT`, default `localhost:6666`); no colon means PORT |
 | `--sql SQL` | runs SQL on `system.dat` / `snapshot.dat` of the current simulation directory |
 
 `--sql` (needs the DuckDB CLI) exposes two views built on the fly from the files'

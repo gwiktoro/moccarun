@@ -160,66 +160,49 @@ class TestNodetunnel:
 
 
 class TestNvr:
-    def test_tunnel_and_cleanup(self, monkeypatch):
+    def _run(self, monkeypatch, rc=0):
         calls = []
-        state = {"listen": 0}
 
         def run(cmd, **kwargs):
             calls.append(cmd)
-            if cmd[0] == "neovide":
-                return ok(cmd)
-            if "bash" in cmd:  # remote listening probe
-                state["listen"] += 1
-                rc = 0 if state["listen"] <= 2 else 1
-                return subprocess.CompletedProcess(cmd, rc, b"", b"")
-            return ok(cmd)
+            return subprocess.CompletedProcess(cmd, rc, b"", b"")
 
-        monkeypatch.setattr(moccarun, "port_in_use", lambda port: port == 6666)
         monkeypatch.setattr(moccarun, "run", run)
+        return calls
+
+    def test_default(self, monkeypatch):
+        calls = self._run(monkeypatch)
+        assert moccarun.main(["--nvr"]) == 0
+        assert calls == [["neovide", "--server=localhost:6666", "--no-tabs"]]
+
+    def test_bare_value_is_port(self, monkeypatch):
+        calls = self._run(monkeypatch)
+        assert moccarun.main(["--nvr", "7777"]) == 0
+        assert calls == [["neovide", "--server=localhost:7777", "--no-tabs"]]
+
+    def test_host_and_port(self, monkeypatch):
+        calls = self._run(monkeypatch)
         assert moccarun.main(["--nvr", "chuck:6666"]) == 0
-        master = next(c for c in calls if c[:2] == ["ssh", "-f"])
-        assert master[master.index("-L") + 1] == "6667:localhost:6666"
-        assert ["neovide", "--server=localhost:6667", "--no-tabs"] in calls
-        assert calls[-1][-3:] == ["-O", "exit", "chuck"] and calls[-1][1] == "-S"
+        assert calls == [["neovide", "--server=chuck:6666", "--no-tabs"]]
 
-    def _quiet_run(self, calls):
-        def run(cmd, **kwargs):
-            calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 1 if "bash" in cmd else 0, b"", b"")
+    def test_host_default_port(self, monkeypatch):
+        calls = self._run(monkeypatch)
+        assert moccarun.main(["--nvr", "chuck:"]) == 0
+        assert calls == [["neovide", "--server=chuck:6666", "--no-tabs"]]
 
-        return run
-
-    def test_bare_value_is_a_port_and_host_defaults_to_localhost(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(moccarun, "port_in_use", lambda port: False)
-        monkeypatch.setattr(moccarun, "run", self._quiet_run(calls))
-        assert moccarun.main(["--nvr", "7777"]) == 1  # nothing listening
-        master = next(c for c in calls if c[:2] == ["ssh", "-f"])
-        assert master[master.index("-L") + 1] == "7777:localhost:7777"
-        assert master[-1] == "localhost"
-
-    def test_no_value_defaults_to_localhost_6666(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(moccarun, "port_in_use", lambda port: False)
-        monkeypatch.setattr(moccarun, "run", self._quiet_run(calls))
-        assert moccarun.main(["--nvr"]) == 1
-        master = next(c for c in calls if c[:2] == ["ssh", "-f"])
-        assert master[master.index("-L") + 1] == "6666:localhost:6666"
-        assert master[-1] == "localhost"
+    def test_default_host_explicit_port(self, monkeypatch):
+        calls = self._run(monkeypatch)
+        assert moccarun.main(["--nvr", ":7777"]) == 0
+        assert calls == [["neovide", "--server=localhost:7777", "--no-tabs"]]
 
     def test_bad_port(self, monkeypatch, log):
         stub_run(monkeypatch)
         assert moccarun.main(["--nvr", "chuck"]) == 1
         assert has(log, "ERROR", "port must be a number")
 
-    def test_no_nvim_listening(self, monkeypatch, log):
-        def run(cmd, **kwargs):
-            return subprocess.CompletedProcess(cmd, 1 if "bash" in cmd else 0, b"", b"")
-
-        monkeypatch.setattr(moccarun, "port_in_use", lambda port: False)
-        monkeypatch.setattr(moccarun, "run", run)
-        assert moccarun.main(["--nvr", "chuck:6666"]) == 1
-        assert has(log, "ERROR", "no nvim listening")
+    def test_neovide_exit_code(self, monkeypatch):
+        self._run(monkeypatch, rc=7)
+        assert moccarun.main(["--nvr", "chuck:6666"]) == 7
 
 
 META = [
