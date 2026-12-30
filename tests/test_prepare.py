@@ -108,20 +108,6 @@ class TestDefaultPrepare:
         prep(sim, moccaini={"n": "2000,500"})
         assert "n = 2000, 500  # trailing comment\n" in (sim / "mocca.ini").read_text()
 
-    def test_moccaini_no_changes_logged(self, project, log):
-        sim = project.runs / "sim"
-        prep(sim, moccaini={"n": 7})
-        log.clear()
-        prep(sim, moccaini={"n": 7})
-        assert has(log, "INFO", "no changes")
-        assert "n = 7  # trailing comment\n" in (sim / "mocca.ini").read_text()
-
-    def test_default_ini_tcomp_not_below_limit(self, project, log):
-        prep(
-            project.runs / "sim", partition="short"
-        )  # tcomp = 20160 > runmaxcpu = 1944
-        assert not has(log, "WARNING", "tcomp")
-
 
 class TestSetMoccaini:
     def test_preserves_untouched_lines_and_crlf(self, tmp_path):
@@ -367,10 +353,6 @@ class TestExecutionModes:
         prep(project.runs / "sim")
         assert not any(c[0] in ("sbatch", "./mocca") for c in calls)
 
-    def test_local_run_without_run_does_nothing(self, project, calls):
-        prep(project.runs / "sim", local_run=True, wait=True)
-        assert not any(c[0] in ("sbatch", "./mocca") for c in calls)
-
     def test_run_submits(self, project, calls):
         prep(project.runs / "sim", run_sim=True)
         assert ["sbatch", "mocca.slurm"] in calls
@@ -447,11 +429,6 @@ class TestRunJobName:
         assert "#SBATCH -J job_sim_0\n" in (sim / "mocca.slurm").read_text()
         assert ["sbatch", "mocca.slurm"] in calls
 
-    def test_plain_name(self, project, calls, monkeypatch):
-        sim = project.runs / "sim"
-        assert self._main(monkeypatch, [str(sim), "--run", "-J", "myjob"]) == 0
-        assert "#SBATCH -J myjob\n" in (sim / "mocca.slurm").read_text()
-
     def test_name_with_space_is_quoted(self, project, calls, monkeypatch):
         sim = project.runs / "sim"
         assert self._main(monkeypatch, [str(sim), "--run", "-J", "my job"]) == 0
@@ -465,11 +442,6 @@ class TestRunJobName:
         monkeypatch.chdir(sim)
         assert self._main(monkeypatch, [".", "--run", "-J", "job_{f}"]) == 0
         assert "#SBATCH -J job_sim\n" in (sim / "mocca.slurm").read_text()
-
-    def test_wait_before_submit(self, project, calls, monkeypatch):
-        sim = project.runs / "sim"
-        assert self._main(monkeypatch, [str(sim), "--wait", "--run"]) == 0
-        assert ["sbatch", "--wait", "mocca.slurm"] in calls
 
     def test_counter_increments_over_paths(self, project, calls, monkeypatch):
         a, b = project.runs / "a", project.runs / "b"

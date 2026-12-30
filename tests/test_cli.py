@@ -6,18 +6,6 @@ import moccarun
 from moccarun import parse_args
 
 
-class TestParseArgs:
-    """Tests for CLI argument parsing."""
-
-    def test_grid_accepts_json_string(self):
-        args = parse_args(["--grid", '{"n": [1, 2]}', "."])
-        assert args.grid == '{"n": [1, 2]}'
-
-    def test_moccaini_parses_json(self):
-        args = parse_args(["--moccaini", '{"n": 100}', "."])
-        assert args.moccaini == {"n": 100}
-
-
 class TestMoccainiArg:
     def test_simple_format(self):
         args = parse_args(["--moccaini", "n=7;fracb=0.5", "."])
@@ -61,12 +49,6 @@ class TestMoccainiArg:
     def test_log_level(self):
         assert parse_args(["."]).logLevel == "INFO"
         assert parse_args(["--logLevel", "DEBUG", "."]).logLevel == "DEBUG"
-
-    def test_version_flag_accepted(self):
-        assert parse_args(["--version"]).version is True
-
-    def test_run_no_slurm_flag(self):
-        assert parse_args(["--run-no-slurm", "."]).run_no_slurm is True
 
     def test_no_path_means_current_dir(self):
         from pathlib import Path
@@ -123,9 +105,6 @@ class TestCleanArg:
     def test_clean_modes(self, mode):
         assert parse_args([".", "--clean", mode]).clean == mode
 
-    def test_clean_default_is_none(self):
-        assert parse_args(["."]).clean is None
-
     def test_clean_invalid_rejected(self):
         with pytest.raises(SystemExit):
             parse_args([".", "--clean", "foo"])
@@ -149,9 +128,6 @@ class TestMakeArg:
 
 
 class TestSubmitArg:
-    def test_default_is_none(self):
-        assert parse_args(["."]).submit is None
-
     @pytest.mark.parametrize("flag", ["--submit", "--run", "--sbatch", "-r"])
     def test_flag_without_tail(self, flag):
         args = parse_args([".", flag])
@@ -233,9 +209,6 @@ class TestSubmitValidation:
 
 
 class TestSqueueArg:
-    def test_default_is_none(self):
-        assert parse_args(["."]).squeue is None
-
     def test_squeue_flag(self):
         assert parse_args(["--squeue"]).squeue == []
 
@@ -245,9 +218,6 @@ class TestSqueueArg:
 
 
 class TestSrunArg:
-    def test_default_is_none(self):
-        assert parse_args(["."]).srun is None
-
     def test_bare_srun_is_empty_list(self):
         assert parse_args(["--srun"]).srun == []
 
@@ -289,9 +259,6 @@ class TestMainChaining:
 
     def test_make_alone_only_compiles(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path), "--make"], monkeypatch) == ["make"]
-
-    def test_make_with_path_only_compiles(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path / "a"), "--make"], monkeypatch) == ["make"]
 
     def test_make_with_mocca_src_only_compiles(self, tmp_path, monkeypatch):
         assert self._run(

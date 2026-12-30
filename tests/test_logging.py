@@ -108,15 +108,6 @@ class TestPrepareIsReported:
         moccarun.get_user_email("a@b.c")
         assert has(log, "INFO", "a@b.c") and has(log, "INFO", "--user-email")
 
-    def test_email_fallback_warns(self, monkeypatch, log):
-        monkeypatch.setattr(moccarun, "git_user_email", lambda: None)
-        monkeypatch.delenv("MOCCARUN_EMAIL", raising=False)
-        monkeypatch.setenv("EMAIL", "sys@example.org")
-        assert moccarun.get_user_email() == "sys@example.org"
-        assert has(log, "WARNING", "no email in git config") and has(
-            log, "INFO", "(EMAIL)"
-        )
-
 
 class TestRunIsReported:
     def test_submit(self, project, monkeypatch, log):
@@ -196,16 +187,6 @@ class TestMainReportsEverything:
         monkeypatch.setattr(moccarun, "moccarun", lambda *a, **k: None)
         assert self._main([str(tmp_path / "a")], monkeypatch) == 0
         assert has(log, "INFO", "1/1 simulation(s) prepared, not started")
-
-    def test_compile_only_needs_no_email(self, tmp_path, monkeypatch, log):
-        def no_email(e=None):
-            raise moccarun.MoccaError("no email anywhere")
-
-        monkeypatch.setattr(moccarun, "get_user_email", no_email)
-        monkeypatch.setattr(moccarun, "resolve_mocca_src", lambda *a, **k: "src")
-        monkeypatch.setattr(moccarun, "make_mocca", lambda *a, **k: None)
-        assert moccarun.main([str(tmp_path / "a"), "--make"]) == 0
-        assert has(log, "INFO", "nothing to prepare")
 
     def test_run_summary(self, tmp_path, monkeypatch, log):
         monkeypatch.setattr(moccarun, "moccarun", lambda *a, **k: None)

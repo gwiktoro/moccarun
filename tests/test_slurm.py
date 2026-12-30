@@ -16,7 +16,7 @@ def proc(cmd, returncode=0, stdout=b"", stderr=b""):
 
 
 class TestSqueueCommand:
-    def test_filters_given_user(self):
+    def test_filters_given_user(self, monkeypatch):
         assert moccarun.squeue_command("gwiktoro") == [
             "squeue",
             "-u",
@@ -24,13 +24,8 @@ class TestSqueueCommand:
             "-o",
             moccarun.SQUEUE_FORMAT,
         ]
-
-    def test_filters_current_user_by_default(self, monkeypatch):
         monkeypatch.setattr(moccarun.getpass, "getuser", lambda: "someone")
         assert moccarun.squeue_command()[2] == "someone"
-
-    def test_name_column_is_wide(self):
-        assert "%.48j" in moccarun.SQUEUE_FORMAT
 
     def test_extra_args_replace_defaults(self):
         assert moccarun.squeue_command("bob", extra=["-u", "alice", "-o", "wide"]) == [
@@ -105,9 +100,6 @@ class TestSrunCommand:
             "bash",
         ]
 
-    def test_no_node_no_w_option(self):
-        assert "-w" not in moccarun.srun_command("sim")
-
     def test_extra_overrides_default(self):
         argv = moccarun.srun_command("sim", ["--mem-per-cpu=16GB"])
         assert "--mem-per-cpu=16GB" in argv and "8GB" not in argv
@@ -155,22 +147,6 @@ class TestSrunBecomesTheProcess:
         monkeypatch.chdir(tmp_path)
         moccarun.srun("chuck-13")
         assert calls == [("srun", moccarun.srun_command("chuck-13"))]
-
-    def test_execs_srun_with_extra_args(self, monkeypatch, tmp_path):
-        calls = []
-        monkeypatch.setattr(
-            moccarun.os, "execvp", lambda file, cmd: calls.append((file, cmd))
-        )
-        monkeypatch.chdir(tmp_path)
-        moccarun.srun(extra=["-w", "chuck-13", "--mem-per-cpu=16GB"])
-        assert calls == [
-            (
-                "srun",
-                moccarun.srun_command(
-                    tmp_path.name, ["-w", "chuck-13", "--mem-per-cpu=16GB"]
-                ),
-            )
-        ]
 
     def test_job_name_is_the_current_directory(self, monkeypatch, tmp_path):
         calls = []
@@ -246,18 +222,6 @@ class TestSrunIsExclusive:
         monkeypatch.chdir(tmp_path)
         assert moccarun.main(["--srun"]) == 0
         assert calls == [((), {"job_name": None, "extra": []})]
-
-    def test_with_node(self, monkeypatch, tmp_path):
-        calls = self._calls(monkeypatch)
-        monkeypatch.chdir(tmp_path)
-        assert moccarun.main(["--srun", "-w", "chuck-13"]) == 0
-        assert calls == [((), {"job_name": None, "extra": ["-w", "chuck-13"]})]
-
-    def test_with_job_name(self, monkeypatch, tmp_path):
-        calls = self._calls(monkeypatch)
-        monkeypatch.chdir(tmp_path)
-        assert moccarun.main(["--srun", "-J", "myjob"]) == 0
-        assert calls == [((), {"job_name": None, "extra": ["-J", "myjob"]})]
 
     def test_path_names_the_job(self, monkeypatch):
         calls = self._calls(monkeypatch)

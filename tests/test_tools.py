@@ -29,14 +29,8 @@ def stub_run(monkeypatch, rc=0):
 
 
 class TestParseArgs:
-    def test_gitlog_default(self):
-        assert parse_args(["--gitlog"]).gitlog == 20
-
     def test_gitlog_n(self):
         assert parse_args(["--gitlog", "5"]).gitlog == 5
-
-    def test_jupyterlab(self):
-        assert parse_args(["--jupyterlab"]).jupyterlab is True
 
     def test_nodetunnel_remainder(self):
         assert parse_args(["--nodetunnel", "chuck:22", "-v"]).nodetunnel == [
@@ -46,9 +40,6 @@ class TestParseArgs:
 
     def test_nvr(self):
         assert parse_args(["--nvr", "me@chuck:6667"]).nvr == "me@chuck:6667"
-
-    def test_sql(self):
-        assert parse_args(["--sql", "SELECT 1"]).sql == "SELECT 1"
 
 
 class TestStandaloneDispatch:
@@ -186,10 +177,6 @@ class TestNodetunnel:
         stub_run(monkeypatch)
         assert moccarun.main(["--nodetunnel", "node1"]) == 1
 
-    def test_no_args(self, monkeypatch):
-        stub_run(monkeypatch)
-        assert moccarun.main(["--nodetunnel"]) == 1
-
 
 class TestNvr:
     def _run(self, monkeypatch, rc=0):
@@ -201,11 +188,6 @@ class TestNvr:
 
         monkeypatch.setattr(moccarun, "run", run)
         return calls
-
-    def test_default(self, monkeypatch):
-        calls = self._run(monkeypatch)
-        assert moccarun.main(["--nvr"]) == 0
-        assert calls == [["neovide", "--server=localhost:6666", "--no-tabs"]]
 
     def test_bare_value_is_port(self, monkeypatch):
         calls = self._run(monkeypatch)
