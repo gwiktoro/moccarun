@@ -1,5 +1,6 @@
-import pytest
 from pathlib import Path
+
+import pytest
 
 import moccarun
 from moccarun import parse_args
@@ -72,7 +73,10 @@ class TestMoccainiArg:
 
         assert moccarun.parse_args([]).paths == []
         assert moccarun.paths_of(moccarun.parse_args([])) == [Path(".")]
-        assert moccarun.paths_of(moccarun.parse_args(["a", "b"])) == [Path("a"), Path("b")]
+        assert moccarun.paths_of(moccarun.parse_args(["a", "b"])) == [
+            Path("a"),
+            Path("b"),
+        ]
 
     def test_multiple_paths_accepted(self):
         assert len(parse_args(["path1", "path2", "path3"]).paths) == 3
@@ -85,8 +89,23 @@ class TestMoccainiArg:
     def test_mocca_paths_options(self):
         from pathlib import Path
 
-        args = parse_args([".", "--mocca-src", "a", "--mocca-binary", "b", "--from", "c", "--keep-mocca-binary"])
-        assert (args.mocca_src, args.mocca_binary, args.ref_dir) == (Path("a"), Path("b"), Path("c"))
+        args = parse_args(
+            [
+                ".",
+                "--mocca-src",
+                "a",
+                "--mocca-binary",
+                "b",
+                "--from",
+                "c",
+                "--keep-mocca-binary",
+            ]
+        )
+        assert (args.mocca_src, args.mocca_binary, args.ref_dir) == (
+            Path("a"),
+            Path("b"),
+            Path("c"),
+        )
         assert args.keep_mocca_binary is True
 
     def test_keep_mocca_binary_default_false(self):
@@ -94,7 +113,6 @@ class TestMoccainiArg:
 
     def test_keep_mocca_binary_short_flag(self):
         assert parse_args(["-k", "."]).keep_mocca_binary is True
-
 
 
 class TestCleanArg:
@@ -124,6 +142,10 @@ class TestMakeArg:
     def test_make_invalid_rejected(self, bad):
         with pytest.raises(SystemExit):
             parse_args([".", "--make", bad])
+
+    def test_make_two_sizes_rejected(self):
+        with pytest.raises(SystemExit):
+            parse_args([".", "--make", "small,large"])
 
 
 class TestSubmitArg:
@@ -166,7 +188,9 @@ class TestParseSbatchArgs:
         ]
 
     def test_value_starting_with_dash_needs_equals(self):
-        assert moccarun.parse_sbatch_args(["--comment=-foo"]) == [("--comment", "-foo", "=")]
+        assert moccarun.parse_sbatch_args(["--comment=-foo"]) == [
+            ("--comment", "-foo", "=")
+        ]
 
     def test_bare_token_rejected(self):
         with pytest.raises(moccarun.MoccaError, match="not an sbatch option"):
@@ -209,15 +233,15 @@ class TestSubmitValidation:
 
 
 class TestSqueueArg:
-    def test_default_is_false(self):
-        assert parse_args(["."]).squeue is False
+    def test_default_is_none(self):
+        assert parse_args(["."]).squeue is None
 
     def test_squeue_flag(self):
-        assert parse_args(["--squeue"]).squeue is True
+        assert parse_args(["--squeue"]).squeue == []
 
-    def test_squeue_takes_no_value(self):
-        args = parse_args(["--squeue", "wide"])
-        assert (args.squeue, args.paths) == (True, [Path("wide")])
+    def test_squeue_trailing_args(self):
+        args = parse_args(["--squeue", "-u", "alice", "-o", "wide"])
+        assert (args.squeue, args.paths) == (["-u", "alice", "-o", "wide"], [])
 
 
 class TestSrunArg:
@@ -248,16 +272,20 @@ class TestMainChaining:
         order = []
         monkeypatch.setattr(moccarun, "resolve_mocca_src", lambda *a, **k: "src")
         monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: "me@example.org")
-        monkeypatch.setattr(moccarun, "make_mocca", lambda *a, **k: order.append("make"))
-        monkeypatch.setattr(moccarun, "clean_dir", lambda *a, **k: order.append("clean"))
+        monkeypatch.setattr(
+            moccarun, "make_mocca", lambda *a, **k: order.append("make")
+        )
+        monkeypatch.setattr(
+            moccarun, "clean_dir", lambda *a, **k: order.append("clean")
+        )
         monkeypatch.setattr(moccarun, "moccarun", lambda *a, **k: order.append("run"))
         assert moccarun.main(argv) == 0
         return order
 
     def test_clean_inside_prepare_not_a_separate_step(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path), "--make", "--clean", "--run"], monkeypatch) == [
-            "make", "run"
-        ]
+        assert self._run(
+            [str(tmp_path), "--make", "--clean", "--run"], monkeypatch
+        ) == ["make", "run"]
 
     def test_make_alone_only_compiles(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path), "--make"], monkeypatch) == ["make"]
@@ -266,13 +294,21 @@ class TestMainChaining:
         assert self._run([str(tmp_path / "a"), "--make"], monkeypatch) == ["make"]
 
     def test_make_with_mocca_src_only_compiles(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path), "--make", "--mocca-src", "x"], monkeypatch) == ["make"]
+        assert self._run(
+            [str(tmp_path), "--make", "--mocca-src", "x"], monkeypatch
+        ) == ["make"]
 
     def test_make_then_run(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path), "--make", "--run"], monkeypatch) == ["make", "run"]
+        assert self._run([str(tmp_path), "--make", "--run"], monkeypatch) == [
+            "make",
+            "run",
+        ]
 
     def test_make_with_partition_prepares(self, tmp_path, monkeypatch):
-        assert self._run([str(tmp_path), "--make", "-p", "short"], monkeypatch) == ["make", "run"]
+        assert self._run([str(tmp_path), "--make", "-p", "short"], monkeypatch) == [
+            "make",
+            "run",
+        ]
 
     def test_default_only_prepares(self, tmp_path, monkeypatch):
         assert self._run([str(tmp_path)], monkeypatch) == ["run"]
@@ -286,15 +322,27 @@ class TestMainChaining:
     def test_make_needs_single_path(self, tmp_path, monkeypatch):
         calls = []
         monkeypatch.setattr(moccarun, "resolve_mocca_src", lambda *a, **k: "src")
-        monkeypatch.setattr(moccarun, "make_mocca", lambda *a, **k: calls.append("make"))
+        monkeypatch.setattr(
+            moccarun, "make_mocca", lambda *a, **k: calls.append("make")
+        )
         assert moccarun.main([str(tmp_path / "a"), str(tmp_path / "b"), "--make"]) == 1
         assert calls == []
 
     def test_grid_expands_paths_and_ini(self, tmp_path, monkeypatch):
         calls = []
         monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: "me@example.org")
-        monkeypatch.setattr(moccarun, "moccarun", lambda path, *a, **k: calls.append((path.name, k["moccaini"])))
-        argv = [str(tmp_path), "--grid", '{"n": [1, 2], "w0": [3]}', "--moccaini", '{"fracb": 0.5}']
+        monkeypatch.setattr(
+            moccarun,
+            "moccarun",
+            lambda path, *a, **k: calls.append((path.name, k["moccaini"])),
+        )
+        argv = [
+            str(tmp_path),
+            "--grid",
+            '{"n": [1, 2], "w0": [3]}',
+            "--moccaini",
+            '{"fracb": 0.5}',
+        ]
         assert moccarun.main(argv) == 0
         assert calls == [
             ("n=1_w0=3", {"fracb": 0.5, "n": 1, "w0": 3}),
@@ -308,8 +356,18 @@ class TestMainChaining:
     def test_grid_overrides_moccaini(self, tmp_path, monkeypatch):
         calls = []
         monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: "me@example.org")
-        monkeypatch.setattr(moccarun, "moccarun", lambda path, *a, **k: calls.append((path.name, k["moccaini"])))
-        argv = [str(tmp_path), "--grid", '{"n": [1, 2]}', "--moccaini", '{"n": 99, "fracb": 0.5}']
+        monkeypatch.setattr(
+            moccarun,
+            "moccarun",
+            lambda path, *a, **k: calls.append((path.name, k["moccaini"])),
+        )
+        argv = [
+            str(tmp_path),
+            "--grid",
+            '{"n": [1, 2]}',
+            "--moccaini",
+            '{"n": 99, "fracb": 0.5}',
+        ]
         assert moccarun.main(argv) == 0
         assert calls == [
             ("n=1", {"fracb": 0.5, "n": 1}),
@@ -382,7 +440,9 @@ class TestMakeMocca:
     def test_size_edits_params_h(self, tmp_path, monkeypatch):
         (tmp_path / "MOCCA").mkdir()
         params = tmp_path / "MOCCA" / "params.h"
-        params.write_text("      PARAMETER (NMAX=3276007,NBMAX3=1596002,NZONMA=20100,NSUPZO=400)\n")
+        params.write_text(
+            "      PARAMETER (NMAX=3276007,NBMAX3=1596002,NZONMA=20100,NSUPZO=400)\n"
+        )
 
         def fake_run(cmd, **k):
             (tmp_path / "mocca").write_text("binary")
@@ -407,7 +467,9 @@ class TestGridTargets:
         ]
 
     def test_list_stays_multiple(self, tmp_path):
-        assert [p.name for p, _ in moccarun.grid_targets(tmp_path, '{"n": [1, 2]}')] == [
+        assert [
+            p.name for p, _ in moccarun.grid_targets(tmp_path, '{"n": [1, 2]}')
+        ] == [
             "n=1",
             "n=2",
         ]

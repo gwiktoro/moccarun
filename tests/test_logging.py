@@ -24,7 +24,9 @@ def fake_run(monkeypatch, **results):
     def run(cmd, **k):
         name = cmd[0].lstrip("./")
         if name in results:
-            return subprocess.CompletedProcess(cmd, results[name], stdout=b"out", stderr=b"boom")
+            return subprocess.CompletedProcess(
+                cmd, results[name], stdout=b"out", stderr=b"boom"
+            )
         return real(cmd, **k)
 
     monkeypatch.setattr(moccarun, "run", run)
@@ -38,7 +40,11 @@ class TestDefaults:
         moccarun.setup_logging("INFO")
         logger.info("hello")
         err = capsys.readouterr().err
-        assert err.strip().endswith("hello") and "INFO" in err and "20" not in err.split("INFO")[0]
+        assert (
+            err.strip().endswith("hello")
+            and "INFO" in err
+            and "20" not in err.split("INFO")[0]
+        )
 
 
 class TestPrepareIsReported:
@@ -107,7 +113,9 @@ class TestPrepareIsReported:
         monkeypatch.delenv("MOCCARUN_EMAIL", raising=False)
         monkeypatch.setenv("EMAIL", "sys@example.org")
         assert moccarun.get_user_email() == "sys@example.org"
-        assert has(log, "WARNING", "no email in git config") and has(log, "INFO", "(EMAIL)")
+        assert has(log, "WARNING", "no email in git config") and has(
+            log, "INFO", "(EMAIL)"
+        )
 
 
 class TestRunIsReported:
@@ -156,7 +164,9 @@ class TestMakeAndClean:
     def test_params_h_key_missing_warns(self, tmp_path, monkeypatch, log):
         (tmp_path / "MOCCA").mkdir()
         (tmp_path / "MOCCA" / "params.h").write_text("nothing here")
-        monkeypatch.setattr(moccarun, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0))
+        monkeypatch.setattr(
+            moccarun, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0)
+        )
         with pytest.raises(moccarun.MoccaError):  # no binary produced
             moccarun.make_mocca(tmp_path, opts=["large"])
         assert has(log, "WARNING", "NMAX not found")
@@ -208,7 +218,9 @@ class TestMainReportsEverything:
         assert has(log, "WARNING", "cleaning")  # dir is created, then cleaned
         assert (project.runs / "new" / "mocca.ini").is_file()
 
-    def test_bad_grid_json_is_an_error_not_a_traceback(self, tmp_path, monkeypatch, log):
+    def test_bad_grid_json_is_an_error_not_a_traceback(
+        self, tmp_path, monkeypatch, log
+    ):
         assert self._main([str(tmp_path), "--grid", "{not json"], monkeypatch) == 1
         assert has(log, "ERROR", "--grid")
 

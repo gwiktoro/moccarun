@@ -35,8 +35,18 @@ runmaxcpu = 0
 
 
 def git(cwd, *args):
-    cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
-    p = subprocess.run([*cmd, *args], cwd=cwd, capture_output=True, text=True, check=True)
+    cmd = [
+        "git",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.org",
+        "-c",
+        "commit.gpgsign=false",
+    ]
+    p = subprocess.run(
+        [*cmd, *args], cwd=cwd, capture_output=True, text=True, check=True
+    )
     return p.stdout.strip()
 
 
@@ -44,7 +54,9 @@ def make_mocca_repo(root, remote="git@example.org:mocca/mocca.git"):
     """A git repo with a MOCCA-like src/ (the files MOCCA identification needs); returns src"""
     src = root / "src"
     (src / "MOCCA").mkdir(parents=True)
-    (src / "makefile").write_text("default: mocca\n\nmocca: headers common\n\t$(FC) -o mocca\n")
+    (src / "makefile").write_text(
+        "default: mocca\n\nmocca: headers common\n\t$(FC) -o mocca\n"
+    )
     for f in ("montcarl.f", "input.f", "version.f", "params.h"):
         (src / "MOCCA" / f).write_text("")
     (src / "mocca-default-1pop.ini").write_text(INI)
@@ -53,7 +65,9 @@ def make_mocca_repo(root, remote="git@example.org:mocca/mocca.git"):
     for d in ("bse", "fewbody", "iniparser", "marsene"):
         (src / d).mkdir()
         (src / d / "x.c").write_text("")
-    (src / "mocca").write_text("binary")  # built binary, untracked in reality; harmless here
+    (src / "mocca").write_text(
+        "binary"
+    )  # built binary, untracked in reality; harmless here
     git(root, "init", "-q")
     if remote:
         git(root, "remote", "add", "origin", remote)
@@ -78,7 +92,10 @@ def log(monkeypatch):
     records = []
     # main() reconfigures loguru; keep this sink
     monkeypatch.setattr(moccarun, "setup_logging", lambda level="INFO": None)
-    hid = logger.add(lambda m: records.append((m.record["level"].name, m.record["message"])), level="INFO")
+    hid = logger.add(
+        lambda m: records.append((m.record["level"].name, m.record["message"])),
+        level="INFO",
+    )
     yield records
     try:
         logger.remove(hid)

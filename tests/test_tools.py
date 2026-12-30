@@ -39,7 +39,10 @@ class TestParseArgs:
         assert parse_args(["--jupyterlab"]).jupyterlab is True
 
     def test_nodetunnel_remainder(self):
-        assert parse_args(["--nodetunnel", "chuck:22", "-v"]).nodetunnel == ["chuck:22", "-v"]
+        assert parse_args(["--nodetunnel", "chuck:22", "-v"]).nodetunnel == [
+            "chuck:22",
+            "-v",
+        ]
 
     def test_nvr(self):
         assert parse_args(["--nvr", "me@chuck:6667"]).nvr == "me@chuck:6667"
@@ -59,12 +62,17 @@ class TestStandaloneDispatch:
         assert moccarun.main([str(tmp_path), "--gitlog"]) == 1
         assert has(log, "ERROR", "takes no paths")
 
-    def test_squeue_is_allowed_and_runs_last(self, monkeypatch):
+    def test_squeue_cannot_be_combined(self, monkeypatch, log):
         calls = stub_run(monkeypatch)
-        monkeypatch.setattr(moccarun, "squeue", lambda: calls.append(["squeue"]))
-        assert moccarun.main(["--gitlog", "--squeue"]) == 0
-        assert calls[0] == ["git", "fetch", "--all", "--prune"]
-        assert calls[-1] == ["squeue"]
+        assert moccarun.main(["--gitlog", "--squeue"]) == 1
+        assert calls == []
+        assert has(log, "ERROR", "cannot be combined")
+
+    def test_squeue_is_standalone_with_trailing_args(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(moccarun, "squeue", lambda **kw: calls.append(kw) or 0)
+        assert moccarun.main(["--squeue", "-u", "alice"]) == 0
+        assert calls == [{"extra": ["-u", "alice"]}]
 
 
 class TestGitlog:
@@ -81,9 +89,19 @@ class TestGitlog:
         assert calls == [["git", "fetch", "--all", "--prune"]]
         assert has(log, "ERROR", "git fetch failed")
 
-    def test_zero_is_rejected(self, monkeypatch):
-        stub_run(monkeypatch)
+    def test_zero_is_rejected(self, monkeypatch, log):
+        calls = stub_run(monkeypatch)
         assert moccarun.main(["--gitlog", "0"]) == 1
+        assert calls == []
+        assert has(log, "ERROR", "positive number")
+
+
+class TestGrep:
+    def test_no_source_files_is_an_error(self, tmp_path, monkeypatch):
+        calls = stub_run(monkeypatch)
+        with pytest.raises(moccarun.MoccaError, match="no Fortran source files"):
+            moccarun.grep_mocca(tmp_path, "foo")
+        assert calls == []
 
 
 class TestJupyterlab:
@@ -92,7 +110,13 @@ class TestJupyterlab:
         assert moccarun.main(["--jupyterlab"]) == 0
         assert calls == [
             ["uv", "run", "jupyter", "lab", "--version"],
-            ["uv", "run", "jupyter", "lab", "--ResourceUseDisplay.track_cpu_percent=True"],
+            [
+                "uv",
+                "run",
+                "jupyter",
+                "lab",
+                "--ResourceUseDisplay.track_cpu_percent=True",
+            ],
         ]
 
     def test_installs_when_missing(self, monkeypatch, log):
@@ -100,7 +124,9 @@ class TestJupyterlab:
 
         def run(cmd, **kwargs):
             calls.append(cmd)
-            missing = cmd[:4] == ["uv", "run", "jupyter", "lab"] and cmd[-1] == "--version"
+            missing = (
+                cmd[:4] == ["uv", "run", "jupyter", "lab"] and cmd[-1] == "--version"
+            )
             return subprocess.CompletedProcess(cmd, 1 if missing else 0, b"", b"")
 
         monkeypatch.setattr(moccarun, "run", run)
@@ -119,7 +145,9 @@ class TestNodetunnel:
         calls = []
         monkeypatch.delenv("NODETUNNEL_JUMP", raising=False)
         monkeypatch.setattr(moccarun, "free_port", lambda port: True)
-        monkeypatch.setattr(moccarun, "run", lambda cmd, **k: calls.append(cmd) or ok(cmd))
+        monkeypatch.setattr(
+            moccarun, "run", lambda cmd, **k: calls.append(cmd) or ok(cmd)
+        )
         assert moccarun.main(["--nodetunnel", "7000:node1:22", "-v"]) == 0
         assert calls[-1] == [
             "ssh",
@@ -138,7 +166,9 @@ class TestNodetunnel:
         ports = iter([False, False, True])
         calls = []
         monkeypatch.setattr(moccarun, "free_port", lambda port: next(ports))
-        monkeypatch.setattr(moccarun, "run", lambda cmd, **k: calls.append(cmd) or ok(cmd))
+        monkeypatch.setattr(
+            moccarun, "run", lambda cmd, **k: calls.append(cmd) or ok(cmd)
+        )
         assert moccarun.main(["--nodetunnel", "node1:22"]) == 0
         assert calls[-1][calls[-1].index("-L") + 1] == "24:localhost:22"
 
@@ -146,7 +176,9 @@ class TestNodetunnel:
         calls = []
         monkeypatch.setenv("NODETUNNEL_JUMP", "jump.example")
         monkeypatch.setattr(moccarun, "free_port", lambda port: True)
-        monkeypatch.setattr(moccarun, "run", lambda cmd, **k: calls.append(cmd) or ok(cmd))
+        monkeypatch.setattr(
+            moccarun, "run", lambda cmd, **k: calls.append(cmd) or ok(cmd)
+        )
         assert moccarun.main(["--nodetunnel", "node1:22"]) == 0
         assert "jump.example" in calls[-1]
 
@@ -247,7 +279,9 @@ class TestDuckdbSql:
 
     def test_snapshot_sql(self):
         sql = moccarun.duckdb_snapshot(META, 1)
-        assert sql.startswith("CREATE VIEW snapshot AS SELECT tsnap, nsnap, outputIdsnap")
+        assert sql.startswith(
+            "CREATE VIEW snapshot AS SELECT tsnap, nsnap, outputIdsnap"
+        )
         assert "'tsnap': 'DOUBLE'" in sql
         assert "'nsnap': 'BIGINT'" in sql and "'outputIdsnap': 'BIGINT'" in sql
         assert "skip=1" in sql
@@ -282,7 +316,13 @@ class TestDuckdbQuery:
         write_dat(
             tmp_path / "snapshot.dat",
             META,
-            ["  2 0.5 7 ###", "  1 2.0 3.0 4.0", "  2 2.1 3.1 4.1", "  3 1.5 8 ###", "  3 2.2 3.2 4.2"],
+            [
+                "  2 0.5 7 ###",
+                "  1 2.0 3.0 4.0",
+                "  2 2.1 3.1 4.1",
+                "  3 1.5 8 ###",
+                "  3 2.2 3.2 4.2",
+            ],
         )
         monkeypatch.chdir(tmp_path)
         sql = "SELECT tsnap, nsnap, outputIdsnap, count(*) AS rows FROM snapshot GROUP BY ALL ORDER BY tsnap"

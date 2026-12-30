@@ -1,6 +1,7 @@
 import pytest
 
 import moccarun
+
 from .conftest import git, make_mocca_repo
 
 
@@ -27,7 +28,9 @@ class TestFindMoccaSrc:
     def test_mocca_src_takes_precedence_over_src(self, tmp_path):
         """both valid: <git-root>/mocca/src wins over <git-root>/src"""
         outer_src = make_mocca_repo(tmp_path)  # git root with a valid src/ ...
-        inner_src = make_mocca_repo(tmp_path / "mocca")  # ... and a nested valid mocca/src
+        inner_src = make_mocca_repo(
+            tmp_path / "mocca"
+        )  # ... and a nested valid mocca/src
         assert moccarun.validate_mocca_src(outer_src) == outer_src
         assert moccarun.find_mocca_src_path(tmp_path) == inner_src
 
@@ -49,7 +52,9 @@ class TestFindMoccaSrc:
         (tmp_path / "src").mkdir()
         with pytest.raises(moccarun.MoccaError) as e:
             moccarun.find_mocca_src_path(tmp_path)
-        assert str(tmp_path / "mocca" / "src") in str(e.value) and str(tmp_path / "src") in str(e.value)
+        assert str(tmp_path / "mocca" / "src") in str(e.value) and str(
+            tmp_path / "src"
+        ) in str(e.value)
 
 
 class TestValidateMoccaSrc:
@@ -75,7 +80,10 @@ class TestValidateMoccaSrc:
         git(tmp_path, "remote", "add", "upstream", "git@example.org:mocca/mocca.git")
         assert moccarun.validate_mocca_src(src) == src
 
-    @pytest.mark.parametrize("remote", ["git@example.org:me/moccarun.git", "git@example.org:mocca/other.git", None])
+    @pytest.mark.parametrize(
+        "remote",
+        ["git@example.org:me/moccarun.git", "git@example.org:mocca/other.git", None],
+    )
     def test_other_repo_name_rejected(self, tmp_path, remote):
         """right files, wrong repository (folder named mocca is not enough)"""
         root = tmp_path / "mocca"  # folder name is irrelevant
@@ -84,7 +92,16 @@ class TestValidateMoccaSrc:
         with pytest.raises(moccarun.MoccaError, match="not the MOCCA repository"):
             moccarun.validate_mocca_src(src)
 
-    @pytest.mark.parametrize("name", ["mocca-default-2pop.ini", "mocca.slurm", "makefile", "MOCCA/montcarl.f", "bse"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "mocca-default-2pop.ini",
+            "mocca.slurm",
+            "makefile",
+            "MOCCA/montcarl.f",
+            "bse",
+        ],
+    )
     def test_missing_tracked_files_rejected(self, project, name):
         import shutil
 

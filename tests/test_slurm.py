@@ -32,17 +32,47 @@ class TestSqueueCommand:
     def test_name_column_is_wide(self):
         assert "%.48j" in moccarun.SQUEUE_FORMAT
 
+    def test_extra_args_replace_defaults(self):
+        assert moccarun.squeue_command("bob", extra=["-u", "alice", "-o", "wide"]) == [
+            "squeue",
+            "-u",
+            "alice",
+            "-o",
+            "wide",
+        ]
+
+    def test_aliases_replace_defaults(self):
+        cmd = moccarun.squeue_command(
+            "bob", extra=["--user", "alice", "--format", "wide"]
+        )
+        assert cmd == ["squeue", "--user", "alice", "--format", "wide"]
+
+    def test_other_extra_args_are_appended(self):
+        assert moccarun.squeue_command("bob", extra=["-c", "1"]) == [
+            "squeue",
+            "-u",
+            "bob",
+            "-o",
+            moccarun.SQUEUE_FORMAT,
+            "-c",
+            "1",
+        ]
+
 
 class TestSqueue:
     def test_prints_the_queue(self, monkeypatch, capsys):
-        monkeypatch.setattr(moccarun, "run", lambda cmd, **k: proc(cmd, stdout=b"JOBID NAME\n"))
+        monkeypatch.setattr(
+            moccarun, "run", lambda cmd, **k: proc(cmd, stdout=b"JOBID NAME\n")
+        )
         moccarun.squeue()
         assert "JOBID NAME" in capsys.readouterr().out
 
     def test_command_is_logged(self, monkeypatch, log):
         monkeypatch.setattr(moccarun, "run", lambda cmd, **k: proc(cmd, stdout=b"q"))
         moccarun.squeue()
-        assert has(log, "INFO", "squeue -u ") and has(log, "INFO", moccarun.SQUEUE_FORMAT)
+        assert has(log, "INFO", "squeue -u ") and has(
+            log, "INFO", moccarun.SQUEUE_FORMAT
+        )
 
     def test_failure_is_an_error(self, monkeypatch):
         monkeypatch.setattr(
@@ -119,18 +149,27 @@ class TestSrunCommand:
 class TestSrunBecomesTheProcess:
     def test_execs_srun(self, monkeypatch, tmp_path):
         calls = []
-        monkeypatch.setattr(moccarun.os, "execvp", lambda file, cmd: calls.append((file, cmd)))
+        monkeypatch.setattr(
+            moccarun.os, "execvp", lambda file, cmd: calls.append((file, cmd))
+        )
         monkeypatch.chdir(tmp_path)
         moccarun.srun("chuck-13")
         assert calls == [("srun", moccarun.srun_command("chuck-13"))]
 
     def test_execs_srun_with_extra_args(self, monkeypatch, tmp_path):
         calls = []
-        monkeypatch.setattr(moccarun.os, "execvp", lambda file, cmd: calls.append((file, cmd)))
+        monkeypatch.setattr(
+            moccarun.os, "execvp", lambda file, cmd: calls.append((file, cmd))
+        )
         monkeypatch.chdir(tmp_path)
         moccarun.srun(extra=["-w", "chuck-13", "--mem-per-cpu=16GB"])
         assert calls == [
-            ("srun", moccarun.srun_command(tmp_path.name, ["-w", "chuck-13", "--mem-per-cpu=16GB"]))
+            (
+                "srun",
+                moccarun.srun_command(
+                    tmp_path.name, ["-w", "chuck-13", "--mem-per-cpu=16GB"]
+                ),
+            )
         ]
 
     def test_job_name_is_the_current_directory(self, monkeypatch, tmp_path):
@@ -150,59 +189,47 @@ class TestSrunBecomesTheProcess:
         assert has(log, "ERROR", "srun")
 
 
-class TestSqueueLast:
+class TestSqueueStandalone:
     @staticmethod
-    def _stub(monkeypatch, order):
-        monkeypatch.setattr(moccarun, "get_user_email", lambda e=None: EMAIL)
-        monkeypatch.setattr(moccarun, "resolve_mocca_src", lambda *a, **k: "src")
-        monkeypatch.setattr(moccarun, "moccarun", lambda *a, **k: order.append("run"))
-        monkeypatch.setattr(moccarun, "squeue", lambda *a, **k: order.append("squeue"))
+    def _stub(monkeypatch, calls):
+        monkeypatch.setattr(moccarun, "squeue", lambda *a, **k: calls.append((a, k)))
 
-    def test_alone_prepares_nothing(self, monkeypatch):
-        order = []
-        self._stub(monkeypatch, order)
+    def test_alone_runs_only_squeue(self, monkeypatch):
+        calls = []
+        self._stub(monkeypatch, calls)
         assert moccarun.main(["--squeue"]) == 0
-        assert order == ["squeue"]
+        assert calls == [((), {"extra": []})]
 
-    def test_after_simulations(self, tmp_path, monkeypatch):
-        order = []
-        self._stub(monkeypatch, order)
-        assert moccarun.main([str(tmp_path / "sim"), "--squeue", "--run"]) == 0
-        assert order == ["run", "squeue"]
+    def test_trailing_args_are_passed_to_squeue(self, monkeypatch):
+        calls = []
+        self._stub(monkeypatch, calls)
+        assert moccarun.main(["--squeue", "-u", "alice", "-o", "wide"]) == 0
+        assert calls == [((), {"extra": ["-u", "alice", "-o", "wide"]})]
 
-    def test_after_simulations_with_job_name(self, tmp_path, monkeypatch):
-        order = []
-        self._stub(monkeypatch, order)
-        argv = [str(tmp_path / "sim"), "--squeue", "--run", "-J", "job"]
-        assert moccarun.main(argv) == 0
-        assert order == ["run", "squeue"]
+    def test_unrelated_options_are_rejected(self, monkeypatch, log):
+        calls = []
+        self._stub(monkeypatch, calls)
+        assert moccarun.main(["--user-email", EMAIL, "--squeue"]) == 1
+        assert calls == []
+        assert has(log, "ERROR", "cannot be combined")
 
-    def test_after_preparation_only(self, tmp_path, monkeypatch):
-        order = []
-        self._stub(monkeypatch, order)
-        moccarun.main([str(tmp_path / "sim"), "--squeue"])
-        assert order == ["run", "squeue"]
+    def test_paths_are_rejected(self, tmp_path, monkeypatch, log):
+        calls = []
+        self._stub(monkeypatch, calls)
+        assert moccarun.main([str(tmp_path / "sim"), "--squeue"]) == 1
+        assert calls == []
+        assert has(log, "ERROR", "takes no paths")
 
-    def test_after_grep(self, monkeypatch, tmp_path):
-        order = []
-        self._stub(monkeypatch, order)
-        monkeypatch.setattr(moccarun, "grep_mocca", lambda *a, **k: order.append("grep"))
-        assert moccarun.main(["--grep", "foo", str(tmp_path), "--squeue"]) == 0
-        assert order == ["grep", "squeue"]
-
-    def test_other_options_warn_and_are_ignored(self, tmp_path, monkeypatch, log):
-        order = []
-        self._stub(monkeypatch, order)
-        argv = ["--squeue", "-p", "short", "--from", str(tmp_path), "--user-email", EMAIL]
-        assert moccarun.main(argv) == 0
-        assert order == ["squeue"]
-        assert has(log, "WARNING", "ignoring --from, --partition, --user-email")
+    def test_log_level_is_allowed_before_squeue(self, monkeypatch):
+        calls = []
+        self._stub(monkeypatch, calls)
+        assert moccarun.main(["--logLevel", "DEBUG", "--squeue"]) == 0
+        assert calls == [((), {"extra": []})]
 
     def test_failure_is_reported(self, monkeypatch):
         def boom(*a, **k):
             raise moccarun.MoccaError("squeue failed")
 
-        self._stub(monkeypatch, [])
         monkeypatch.setattr(moccarun, "squeue", boom)
         assert moccarun.main(["--squeue"]) == 1
 
@@ -256,7 +283,6 @@ class TestSrunIsExclusive:
             ["--run-no-slurm"],
             ["--wait"],
             ["-k"],
-            ["--squeue"],
             ["--grep", "x"],
         ],
     )
@@ -264,6 +290,12 @@ class TestSrunIsExclusive:
         calls = self._calls(monkeypatch)
         assert moccarun.main(argv + ["--srun"]) == 1
         assert calls == [] and has(log, "ERROR", "--srun cannot be combined")
+
+    def test_squeue_rejected(self, monkeypatch, log):
+        calls = self._calls(monkeypatch)
+        assert moccarun.main(["--srun", "--squeue"]) == 1
+        assert calls == []
+        assert has(log, "ERROR", "--srun cannot be combined with --squeue")
 
     def test_two_paths_rejected(self, monkeypatch, log):
         calls = self._calls(monkeypatch)

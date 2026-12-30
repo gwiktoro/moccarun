@@ -10,9 +10,10 @@ import socket
 import subprocess
 import sys
 import tempfile
-from argparse import ArgumentParser, ArgumentTypeError, REMAINDER
+from argparse import REMAINDER, ArgumentParser, ArgumentTypeError
 from functools import cache
-from importlib.metadata import PackageNotFoundError, version as dist_version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as dist_version
 from itertools import product
 from pathlib import Path
 
@@ -54,7 +55,13 @@ MOCCA_SIZES = {"small", "large"}
 MOCCA_MAKE_OPTS = MOCCA_SIZES | {"clean"}
 CLEAN_MODES = {
     "all": ["mocca.ini", "mocca.slurm"],
-    "outputs": ["mocca", "mocca.ini", "mocca.slurm", "binary_nbody.dat", "single_nbody.dat"],
+    "outputs": [
+        "mocca",
+        "mocca.ini",
+        "mocca.slurm",
+        "binary_nbody.dat",
+        "single_nbody.dat",
+    ],
 }
 
 # partition -> (--time, --mem-per-cpu, hours)
@@ -84,43 +91,63 @@ OPTION_NAMES = {"ref_dir": "from", "keep_mocca_binary": "keep-mocca-binary"}
 # --submit values that are job-name templates ({f} and {d} are expanded)
 JOB_NAME_KEYS = {"-J", "--job-name"}
 
+GITLOG_FORMAT = "%C(yellow)%h%C(reset) %C(auto)%d%C(reset) %C(green)(%cd)%C(reset) %s %C(dim)- %an%C(reset)"
+
+JUPYTER_PACKAGES = [
+    "jupyter",
+    "jupyterlab",
+    "jupyterlab-execute-time",
+    "jupyterlab-git",
+    "nbdime",
+    "tqdm",
+    "jupyter-ruff",
+    "jupyter-resource-usage",
+]
+
+# MOCCA header type -> DuckDB type (all values fit in 64-bit columns)
+DUCKDB_TYPES = {"DOUBLE": "DOUBLE", "INTEGER": "BIGINT", "LONG": "BIGINT"}
+DUCKDB_STDIN = "/dev/stdin"
+# whitespace -> single tabs, no leading tab (fast C tools, streamed)
+DUCKDB_PIPELINE = (["tr", "-s", " ", "\t"], ["sed", "s/^\t//"])
+# A snapshot marker line (`n tphys outputId ###`) becomes tsnap/nsnap/outputIdsnap
+# columns of the rows that follow it. H is the header line count (passed through
+# untouched, read_csv skips it).
+SNAPSHOT_TAGGER = (
+    'BEGIN{OFS="\t"; seen=0} NR<=H {print; next} '
+    'index($0,"###"){ts=$2;ns=$1;oid=$3;seen=1;next} seen {print ts,ns,oid,$0}'
+)
+
+BASE_ALLOWED = {"paths", "version", "logLevel"}
+STANDALONE_MODES = ("gitlog", "jupyterlab", "nodetunnel", "nvr", "squeue", "sql")
+OPTION_ALIASES = {"--job-name": "-J", "--user": "-u", "--format": "-o"}
+
 
 class MoccaError(ValueError):
     """User-facing error: reported by main() without a traceback."""
 
 
 def fix_path(path: str | Path) -> Path:
-    """ensure that the path is Path() class and is absolute"""
-
+    """Return `path` expanded and absolute as a Path."""
     return Path(path).expanduser().absolute()
 
 
 def run(cmd: str | list[str], **kwargs) -> subprocess.CompletedProcess:
-    """Run subprocess command
-
-    A `str` command is run through the shell, a list is run directly.
-    capture_output=True if not specified in kwargs.
-
-    Args
-        cmd (str | list): command to run
-        **kwargs : passed to subprocess.run()
-    Returns
-        subprocess.CompletedProcess
-    """
+    """Run a command (`str` through the shell, list directly), capturing output by default."""
     kwargs.setdefault("shell", isinstance(cmd, str))
     kwargs.setdefault("capture_output", True)
 
     logger.debug(f"run {cmd=} {kwargs=}")
-    return subprocess.run(cmd, **kwargs)
+    return subprocess.run(cmd, check=kwargs.pop("check", False), **kwargs)
 
 
 def git(*args, cwd) -> str | None:
-    """stdout of a git command run in `cwd`, None on failure"""
+    """Return stdout of a git command run in `cwd`, or None on failure."""
     p = run(["git", "-C", str(cwd), *args])
     return p.stdout.decode().strip() if p.returncode == 0 else None
 
 
 def git_user_email() -> str | None:
+    """Return `git config user.email`, or None if unavailable."""
     try:
         p = run(["git", "config", "--get", "user.email"])
     except OSError:
@@ -129,10 +156,7 @@ def git_user_email() -> str | None:
 
 
 def get_user_email(cli_email: str | None = None) -> str:
-    """Get user email for SLURM notifications.
-
-    Priority: CLI arg > MOCCARUN_EMAIL env > git config user.email > EMAIL env
-    """
+    """Get the email for SLURM notifications (CLI > MOCCARUN_EMAIL > git config > EMAIL)."""
     if cli_email:
         logger.info(f"email for SLURM notifications: {cli_email} (--user-email)")
         return cli_email
@@ -161,12 +185,14 @@ def optional_user_email(cli_email: str | None = None) -> str | None:
     try:
         return get_user_email(cli_email)
     except MoccaError:
-        logger.warning("no email found; leaving --mail-user unchanged (nothing will be submitted)")
+        logger.warning(
+            "no email found; leaving --mail-user unchanged (nothing will be submitted)"
+        )
         return None
 
 
 def clean_dir(path, keep=None):
-    """Cleans the target directory from all files except those specified in `keep`"""
+    """Remove all entries in `path` whose names are not in `keep`."""
 
     path = fix_path(path)
     keep = keep or []
@@ -182,28 +208,14 @@ def clean_dir(path, keep=None):
 
 
 def remote_repo_names(repo) -> set[str]:
-    """Repository names from the URLs of all git remotes (".../mocca/mocca.git" -> "mocca")"""
+    """Return repository names from all git remote URLs (`.../mocca/mocca.git` -> `mocca`)."""
     out = git("config", "--get-regexp", r"^remote\..*\.url$", cwd=repo) or ""
     urls = (line.split(maxsplit=1)[1] for line in out.splitlines() if " " in line)
     return {re.split(r"[/:]", u.rstrip("/").removesuffix(".git"))[-1] for u in urls}
 
 
 def validate_mocca_src(src) -> Path:
-    """Verify that `src` is the src/ directory of the MOCCA git repository.
-
-    Checks, in order:
-    - the parent of `src` is the root of its own git repository (not e.g. an
-      uninitialized submodule or a plain subdirectory of another repository);
-    - that repository is named `MOCCA_REPO_NAME` on a git remote;
-    - MOCCA-specific files (`MOCCA_SRC_TRACKED`) are tracked by git in `src`, and
-      the makefile has the `mocca` target.
-
-    Returns:
-        the validated src path
-
-    Raises:
-        MoccaError: if any check fails
-    """
+    """Validate `src` as MOCCA's tracked source directory and return its path."""
     src = fix_path(src)
     repo = src.parent
 
@@ -225,12 +237,18 @@ def validate_mocca_src(src) -> Path:
 
     tracked = (git("ls-files", "--", *MOCCA_SRC_TRACKED, cwd=src) or "").splitlines()
     missing = [
-        f for f in MOCCA_SRC_TRACKED if not any(t == f or t.startswith(f + "/") for t in tracked)
+        f
+        for f in MOCCA_SRC_TRACKED
+        if not any(t == f or t.startswith(f + "/") for t in tracked)
     ]
     if missing:
-        raise MoccaError(f"{src} is not MOCCA's src directory: not tracked by git: {missing}")
+        raise MoccaError(
+            f"{src} is not MOCCA's src directory: not tracked by git: {missing}"
+        )
 
-    if not re.search(r"^mocca\s*:", (src / "makefile").read_text(errors="replace"), re.M):
+    if not re.search(
+        r"^mocca\s*:", (src / "makefile").read_text(errors="replace"), re.MULTILINE
+    ):
         raise MoccaError(f"{src}/makefile has no 'mocca' target")
 
     for f in DEFAULT_INPUTS.values():  # tracked, but may be deleted in the working tree
@@ -241,14 +259,9 @@ def validate_mocca_src(src) -> Path:
 
 
 def find_mocca_src_path(path=None) -> Path:
-    """Find the MOCCA src/ directory: <git-root>/mocca/src, else <git-root>/src
+    """Find MOCCA's src/ directory (`<git-root>/mocca/src`, else `<git-root>/src`).
 
-    <git-root>/mocca/src is for a project containing MOCCA (e.g. as a submodule) and
-    takes precedence; <git-root>/src is for MOCCA's own repository.
-    The git root is that of `path` (default: current directory); `path` may not exist yet.
-
-    Raises:
-        MoccaError: if not in a git repository or no candidate is MOCCA's src
+    Raises `MoccaError` if `path` is not in a git repository or no candidate validates.
     """
     start = fix_path(path or Path.cwd())
     start = next(p for p in (start, *start.parents) if p.is_dir())
@@ -267,12 +280,12 @@ def find_mocca_src_path(path=None) -> Path:
 
 
 def resolve_mocca_src(explicit=None, path=None) -> Path:
-    """`--mocca-src` if given, otherwise <git-root>/mocca/src; always validated"""
+    """Return the validated `--mocca-src` or discover MOCCA's src/ from `path`."""
     return validate_mocca_src(explicit) if explicit else find_mocca_src_path(path)
 
 
 def resolve_mocca_binary(binary: Path) -> Path:
-    """`--mocca-binary` may be the binary itself or a directory containing `mocca`"""
+    """Return the mocca binary path (a file or a directory containing `mocca`)."""
     binary = fix_path(binary)
     if binary.is_dir():
         binary /= "mocca"
@@ -282,12 +295,12 @@ def resolve_mocca_binary(binary: Path) -> Path:
 
 
 def format_ini_value(value):
-    """normalize a value for mocca.ini: one space after each comma"""
+    """Normalize a value for `mocca.ini` (one space after each comma)."""
     return ", ".join(part.strip() for part in str(value).split(","))
 
 
 def _strip_jsonc_comments(text):
-    """remove // and /* */ comments outside strings (JSONC)"""
+    """Remove `//` and `/* */` comments outside strings (JSONC)."""
     out, i, n = [], 0, len(text)
     in_str = False
     while i < n:
@@ -320,7 +333,7 @@ def _strip_jsonc_comments(text):
 
 
 def parse_moccaini(text):
-    """--moccaini value: a JSON object or key=value;key2=value2 (values are strings)"""
+    """Parse a `--moccaini` value: JSON object or `key=value;key2=value2`."""
     stripped = text.strip()
     if stripped.startswith("{"):
         try:
@@ -348,7 +361,7 @@ def parse_moccaini(text):
 
 
 def moccaini_arg(arg):
-    """argparse type for --moccaini: JSON, @file.json[.c] or key=value;..."""
+    """Parse a `--moccaini` argument (JSON, `@file`, or `key=value;...`)."""
     if not arg.startswith("@"):
         return parse_moccaini(arg)
     try:
@@ -358,31 +371,40 @@ def moccaini_arg(arg):
     return parse_moccaini(text)
 
 
-def _warn_tcomp(ini_path, partition):
-    """tcomp below the effective CPU limit: MOCCA would stop before the partition is used up
+def _ini_line_pattern(key):
+    """Regex matching an active `key = value` line without its newline."""
+    return re.compile(
+        rf"^(?P<pre>{re.escape(key)}[ \t]*=[ \t]*)(?P<val>[^#\s][^#]*?)[ \t]*"
+        r"(?P<comment>#.*)?$"
+    )
 
-    Warns only when `partition` is given and the ini has a `tcomp` line; the limit is
-    `runmaxcpu` (from the final ini, 0 if unset) or the partition's max time when 0
-    """
+
+def _ini_value(text: str, key: str) -> float | None:
+    """Return the numeric value of an active `key = ...` line, if valid."""
+    pattern = _ini_line_pattern(key)
+    for line in text.splitlines():
+        if m := pattern.match(line):
+            try:
+                return float(m.group("val").strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _warn_tcomp(ini_path, partition):
+    """Warn when `tcomp` is below the effective CPU limit for `partition`."""
     if partition is None:
         return
     text = ini_path.read_text()
-    values = {}
-    for key in ("tcomp", "runmaxcpu"):
-        m = re.search(rf"^{key}[ \t]*=[ \t]*([^#\s][^#]*?)[ \t]*(#.*)?$", text, re.M)
-        if m is None:
-            continue
-        try:
-            values[key] = float(m.group(1).strip())
-        except ValueError:
-            pass
-    tcomp = values.get("tcomp")
+    tcomp = _ini_value(text, "tcomp")
     if tcomp is None:
         return
-    limit = PARTITIONS[partition][2] * 60
-    runmaxcpu = values.get("runmaxcpu", 0.0)
-    if runmaxcpu > 0:
-        limit = min(runmaxcpu, limit)
+    runmaxcpu = _ini_value(text, "runmaxcpu") or 0.0
+    limit = (
+        min(runmaxcpu, PARTITIONS[partition][2] * 60)
+        if runmaxcpu > 0
+        else PARTITIONS[partition][2] * 60
+    )
     if tcomp < limit:
         what = "runmaxcpu" if runmaxcpu > 0 else "partition limit"
         logger.warning(
@@ -392,28 +414,27 @@ def _warn_tcomp(ini_path, partition):
 
 
 def set_moccaini(path, **kwargs):
-    """make changes to mocca.ini file, keeping all comments
-
-    Args:
-        path (Path | str): path to mocca.ini file
-        kwargs: key and values to update
-
-    Raises:
-        MoccaError: if a key is not set (or only commented out) in the file
-    """
-
+    """Update `mocca.ini` values in place, preserving comments and formatting."""
+    if not kwargs:
+        return
     path = fix_path(path)
-    text = path.read_text()
+    with open(path, newline="") as f:
+        lines = f.readlines()
+
+    patterns = {k: _ini_line_pattern(k) for k in kwargs}
+    matches = {}
+    for i, line in enumerate(lines):
+        eol = line[len(line.rstrip("\r\n")) :]
+        body = line[: len(line) - len(eol)] if eol else line
+        for k in kwargs:
+            if k not in matches and (m := patterns[k].match(body)):
+                matches[k] = (i, m, eol)
+    if missing := [k for k in kwargs if k not in matches]:
+        raise MoccaError(f"key not found in {path}: {missing[0]}")
 
     changed, already = [], 0
     for k, v in kwargs.items():
-        pattern = re.compile(
-            rf"^(?P<pre>{re.escape(k)}[ \t]*=[ \t]*)(?P<val>[^#\s][^#]*?)"
-            r"(?P<comment>[ \t]*#.*)?[ \t]*$",
-            re.M,
-        )
-        if (m := pattern.search(text)) is None:
-            raise MoccaError(f"key not found in {path}: {k}")
+        idx, m, eol = matches[k]
         old, new = m.group("val").strip(), format_ini_value(v)
         logger.debug(f"mocca.ini: {k} = {old} -> {new}")
         if format_ini_value(old) == new:
@@ -422,25 +443,25 @@ def set_moccaini(path, **kwargs):
         changed.append(f"{k} = {old} -> {new}")
         comment = m.group("comment")
         line = f"{k} = {new}  {comment.strip()}" if comment else f"{k} = {new}"
-        text = text[: m.start()] + line + text[m.end() :]
+        lines[idx] = line + eol
     if changed:
         logger.info(f"mocca.ini: {', '.join(changed)}")
+        with open(path, "w", newline="") as f:
+            f.writelines(lines)
     elif already:
         logger.info("mocca.ini: no changes")
 
-    path.write_text(text)
-
 
 def sbatch_line_pattern(key):
-    """regex matching an existing #SBATCH line for `key` (commented lines included)"""
+    """Return the regex matching an existing `#SBATCH` line for `key` (commented lines included)."""
     return re.compile(
         rf"^(?P<prefix>#+)SBATCH[ \t]+{re.escape(key)}(?=[ \t=]|$)(?P<rest>.*)$",
-        re.M,
+        re.MULTILINE,
     )
 
 
 def sbatch_line(key, value, sep) -> str:
-    """one #SBATCH directive for a parsed --submit argument"""
+    """Return one `#SBATCH` directive for a parsed `--submit` argument."""
     if value is None:
         return f"#SBATCH {key}"
     if sep == "=" and key.startswith("--"):
@@ -456,21 +477,7 @@ def set_moccaslurm(
     escape_bin_restart=False,
     sbatch_args=(),
 ):
-    """updates the mocca.slurm file
-
-    Args:
-        path (Path | str): path to mocca.slurm file
-        job_name (str): job name
-        mail_user (str): notification email (also uncomments the line if needed)
-        partition (str): one of PARTITIONS; sets partition, time limit and memory
-        escape_bin_restart (bool): run MOCCA in the escapers' restart mode
-        sbatch_args (iterable): (key, value, separator) raw sbatch arguments; each
-            must match an existing #SBATCH line and is applied last (so it overrides
-            the named options above)
-
-    Raises:
-        MoccaError: if a raw sbatch option has no matching #SBATCH line
-    """
+    """Update `mocca.slurm` in place; raw sbatch overrides are applied last."""
 
     path = fix_path(path)
     if not path.is_file() or path.name != "mocca.slurm":
@@ -481,7 +488,10 @@ def set_moccaslurm(
         subs.append((r"#+SBATCH -J .*", f"#SBATCH -J {shlex.quote(str(job_name))}"))
     if mail_user is not None:
         subs.append(
-            (r"#+SBATCH --mail-user=.*", f"#SBATCH --mail-user={shlex.quote(str(mail_user))}")
+            (
+                r"#+SBATCH --mail-user=.*",
+                f"#SBATCH --mail-user={shlex.quote(str(mail_user))}",
+            )
         )
     if partition is not None:
         time, mem, _ = PARTITIONS[partition]
@@ -490,9 +500,7 @@ def set_moccaslurm(
             (r"#+SBATCH --mem-per-cpu=.*", f"#SBATCH --mem-per-cpu={mem}"),
             (r"#+SBATCH -p .*", f"#SBATCH -p {partition}"),
         ]
-    subs.append(
-        (r"\./mocca\b.*", mocca_command(escape_bin_restart)[1])
-    )
+    subs.append((r"\./mocca\b.*", mocca_command(escape_bin_restart)[1]))
 
     text = path.read_text()
     raw_subs = []
@@ -503,79 +511,89 @@ def set_moccaslurm(
         raw_subs.append((pattern, sbatch_line(key, value, sep)))
 
     for regex, line in subs:
-        text, n = re.subn(rf"^{regex}$", lambda _: line, text, flags=re.M)
+        text, n = re.subn(
+            rf"^{regex}$", lambda _, line=line: line, text, flags=re.MULTILINE
+        )
         if n == 0:
             logger.warning(f"{path.name}: nothing to update, no line matches /{regex}/")
         else:
             logger.info(f"{path.name}: {line}")
     for pattern, line in raw_subs:
-        text = pattern.sub(lambda _: line, text)
+        text = pattern.sub(lambda _, line=line: line, text)
         logger.info(f"{path.name}: {line}")
     path.write_text(text)
 
 
+def mocca_output(escape_bin_restart=False) -> str:
+    """Return the output filename of a local MOCCA run."""
+    return "zzz-escape-bin-restart" if escape_bin_restart else "zzz"
+
+
 def mocca_command(escape_bin_restart=False) -> tuple[list[str], str]:
-    """(argv, slurm-script line) of the command running MOCCA"""
-    if escape_bin_restart:
-        return (
-            ["./mocca", "--escape-bin-restart"],
-            "./mocca --escape-bin-restart > zzz-escape-bin-restart",
-        )
-    return ["./mocca"], "./mocca > zzz"
+    """Return the argv and SLURM-script line that run MOCCA."""
+    argv = ["./mocca"] + (["--escape-bin-restart"] if escape_bin_restart else [])
+    return argv, f"{' '.join(argv)} > {mocca_output(escape_bin_restart)}"
 
 
-def squeue_command(user=None) -> list[str]:
-    """argv listing `user` (default: the current user) jobs, with a wide name column"""
-    return ["squeue", "-u", user or getpass.getuser(), "-o", SQUEUE_FORMAT]
-
-
-def squeue(user=None) -> None:
-    """List the current user's jobs on the queue (captured and printed, like grep_mocca)"""
-    cmd = squeue_command(user)
-    logger.info(f"queue: {' '.join(cmd)}")
-    p = run(cmd)
-    if p.returncode != 0:
-        raise MoccaError(f"squeue failed:\n{p.stderr.decode().strip()}")
-    print(p.stdout.decode())
-
-
-def srun_command(job_name, extra=()) -> list[str]:
-    """argv of an interactive shell on a compute node
-
-    `extra` arguments are passed to srun after the defaults: one whose name matches
-    a default (e.g. --mem-per-cpu=16GB) replaces it, any other is appended.
-    """
-    argv = ["srun", *SRUN_NODES, "-J", job_name, *SRUN_RES]
+def _merge_args(argv: list[str], extra) -> list[str]:
+    """Apply extra options to `argv`, replacing matching defaults and values."""
+    argv = list(argv)
     for arg in extra:
-        if not arg.startswith("-"):  # a value for the preceding flag: never dedup
-            argv = argv + [arg]
+        if not arg.startswith("-"):
+            argv.append(arg)
             continue
         key = arg.split("=", 1)[0]
+        key = OPTION_ALIASES.get(key, key)
         out, i = [], 0
         while i < len(argv):
             a = argv[i]
-            if a == key or a.startswith(key + "="):
-                if a == key and key != "--pty" and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
-                    i += 2  # separate-value flag: drop its value too
+            akey = a.split("=", 1)[0]
+            akey = OPTION_ALIASES.get(akey, akey)
+            if akey == key:
+                if (
+                    a == key
+                    and key != "--pty"
+                    and i + 1 < len(argv)
+                    and not argv[i + 1].startswith("-")
+                ):
+                    i += 2
                 else:
                     i += 1
                 continue
             out.append(a)
             i += 1
         argv = out + [arg]
-    return argv + SRUN_SHELL
+    return argv
+
+
+def squeue_command(user=None, extra=()) -> list[str]:
+    """Return the squeue argv for `user` (default: current user)."""
+    return _merge_args(
+        ["squeue", "-u", user or getpass.getuser(), "-o", SQUEUE_FORMAT], extra
+    )
+
+
+def squeue(user=None, extra=()) -> int:
+    """List the current user's SLURM jobs."""
+    cmd = squeue_command(user, extra)
+    logger.info(f"queue: {' '.join(cmd)}")
+    p = run(cmd)
+    if p.returncode != 0:
+        raise MoccaError(f"squeue failed:\n{p.stderr.decode().strip()}")
+    print(p.stdout.decode())
+    return 0
+
+
+def srun_command(job_name, extra=()) -> list[str]:
+    """Return the srun argv for an interactive shell on a compute node."""
+    return (
+        _merge_args(["srun", *SRUN_NODES, "-J", job_name, *SRUN_RES], extra)
+        + SRUN_SHELL
+    )
 
 
 def srun(job_name=None, extra=()) -> None:
-    """Interactive shell on a compute node, replacing this process
-
-    `mrun --srun` is therefore equivalent to running the same `srun` from the shell: the
-    terminal belongs to the shell until the session ends (nothing is waited for, captured
-    or logged, and there is no exit code to return).
-
-    Raises:
-        OSError: if srun cannot be executed (reported by main())
-    """
+    """Replace this process with an interactive shell on a compute node."""
     cmd = srun_command(job_name or Path.cwd().name, extra)
     logger.info(f"running: {' '.join(cmd)}")
     os.execvp(cmd[0], cmd)
@@ -584,12 +602,11 @@ def srun(job_name=None, extra=()) -> None:
 # STANDALONE TOOLS
 #
 # These modes run in the current directory and never touch the SLURM preparation
-# core. Each one is alone (only --squeue may be added) and is dispatched before
-# execute().
+# core. Each must be the only command and is dispatched before execute().
 
 
 def free_port(port: int) -> bool:
-    """True if nothing is listening on (or bound to) the local TCP port"""
+    """Return True if nothing is listening on (or bound to) the local TCP port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             sock.bind(("", port))
@@ -598,13 +615,8 @@ def free_port(port: int) -> bool:
     return True
 
 
-GITLOG_FORMAT = (
-    "%C(yellow)%h%C(reset) %C(auto)%d%C(reset) %C(green)(%cd)%C(reset) %s %C(dim)- %an%C(reset)"
-)
-
-
 def gitlog(n: int = 20) -> int:
-    """--gitlog [N]: fetch all remotes and graph the last N commits from all of them"""
+    """Fetch all remotes and graph the last `n` commits from all of them."""
     if n < 1:
         raise MoccaError(f"--gitlog needs a positive number of commits, given {n}")
     if run(["git", "fetch", "--all", "--prune"], capture_output=False).returncode != 0:
@@ -625,20 +637,8 @@ def gitlog(n: int = 20) -> int:
     return log.returncode
 
 
-JUPYTER_PACKAGES = [
-    "jupyter",
-    "jupyterlab",
-    "jupyterlab-execute-time",
-    "jupyterlab-git",
-    "nbdime",
-    "tqdm",
-    "jupyter-ruff",
-    "jupyter-resource-usage",
-]
-
-
 def jupyterlab() -> int:
-    """--jupyterlab: start Jupyter Lab, installing it (and extensions) with uv if missing"""
+    """Start Jupyter Lab, installing it (and its extensions) with uv if missing."""
     if run(["uv", "run", "jupyter", "lab", "--version"]).returncode != 0:
         install = ["uv", "add", *JUPYTER_PACKAGES]
         logger.info(f"running: {' '.join(install)}")
@@ -648,13 +648,19 @@ def jupyterlab() -> int:
         logger.info(f"running: {' '.join(setup_git)}")
         if run(setup_git, capture_output=True).returncode != 0:
             raise MoccaError("nbdime config-git failed")
-    start = ["uv", "run", "jupyter", "lab", "--ResourceUseDisplay.track_cpu_percent=True"]
+    start = [
+        "uv",
+        "run",
+        "jupyter",
+        "lab",
+        "--ResourceUseDisplay.track_cpu_percent=True",
+    ]
     logger.info(f"running: {' '.join(start)}")
     return run(start, capture_output=False).returncode
 
 
 def nodetunnel(argv: list[str]) -> int:
-    """--nodetunnel [LOCAL_PORT:]NODE:NODE_PORT [ssh options...]"""
+    """Forward a local port to `NODE:NODE_PORT` through SSH."""
     if not argv:
         raise MoccaError("--nodetunnel needs [LOCAL_PORT:]NODE:NODE_PORT")
     spec, *ssh_args = argv
@@ -694,7 +700,7 @@ def nodetunnel(argv: list[str]) -> int:
 
 
 def nvr(host_spec: str = "6666") -> int:
-    """--nvr [HOST:][PORT]: open nvim in neovide (default localhost:6666); bare value is PORT."""
+    """Open nvim in neovide at `HOST:PORT` (bare value is PORT)."""
     host, port = "localhost", host_spec  # no colon => port
     if ":" in host_spec:
         host, _, port = host_spec.rpartition(":")
@@ -702,25 +708,13 @@ def nvr(host_spec: str = "6666") -> int:
         port = port or "6666"
     if not port.isdigit():
         raise MoccaError(f"--nvr: the port must be a number: {host_spec!r}")
-    return run(["neovide", f"--server={host}:{port}", "--no-tabs"], capture_output=False).returncode
-
-
-# MOCCA header type -> DuckDB type (all values fit in 64-bit columns)
-DUCKDB_TYPES = {"DOUBLE": "DOUBLE", "INTEGER": "BIGINT", "LONG": "BIGINT"}
-DUCKDB_STDIN = "/dev/stdin"
-# whitespace -> single tabs, no leading tab (fast C tools, streamed)
-DUCKDB_PIPELINE = (["tr", "-s", " ", "\t"], ["sed", "s/^\t//"])
-# A snapshot marker line (`n tphys outputId ###`) becomes tsnap/nsnap/outputIdsnap
-# columns of the rows that follow it. H is the header line count (passed through
-# untouched, read_csv skips it).
-SNAPSHOT_TAGGER = (
-    'BEGIN{OFS="\t"; seen=0} NR<=H {print; next} '
-    'index($0,"###"){ts=$2;ns=$1;oid=$3;seen=1;next} seen {print ts,ns,oid,$0}'
-)
+    return run(
+        ["neovide", f"--server={host}:{port}", "--no-tabs"], capture_output=False
+    ).returncode
 
 
 def read_mocca_header(path: Path) -> tuple[list[dict], int]:
-    """(columns, number of header lines) from the JSON comment header of a .dat file"""
+    """Return the JSON header columns and line count of a MOCCA `.dat` file."""
     lines = []
     with open(path) as f:
         for line in f:
@@ -741,16 +735,21 @@ def read_mocca_header(path: Path) -> tuple[list[dict], int]:
 
 
 def duckdb_columns(meta: list[dict], markers: bool = False) -> str:
-    """read_csv `columns` map: c1..cN with the header types (+ the marker columns)"""
-    cols = ["'tsnap': 'DOUBLE'", "'nsnap': 'BIGINT'", "'outputIdsnap': 'BIGINT'"] if markers else []
+    """Return the `read_csv` columns map for `c1..cN` with header types and markers."""
+    cols = (
+        ["'tsnap': 'DOUBLE'", "'nsnap': 'BIGINT'", "'outputIdsnap': 'BIGINT'"]
+        if markers
+        else []
+    )
     cols += [
-        f"'c{i}': '{DUCKDB_TYPES.get(col['type'], 'VARCHAR')}'" for i, col in enumerate(meta, 1)
+        f"'c{i}': '{DUCKDB_TYPES.get(col['type'], 'VARCHAR')}'"
+        for i, col in enumerate(meta, 1)
     ]
     return "{" + ", ".join(cols) + "}"
 
 
 def duckdb_csv(skip: int, meta: list[dict], markers: bool = False) -> str:
-    """read_csv() over the piped, tab-separated data (header lines skipped)"""
+    """Return `read_csv()` over the piped, tab-separated data (header skipped)."""
     return (
         f"read_csv('{DUCKDB_STDIN}', auto_detect=false, delim='\t', quote='', header=false, "
         f"null_padding=true, skip={skip}, columns={duckdb_columns(meta, markers)})"
@@ -758,17 +757,17 @@ def duckdb_csv(skip: int, meta: list[dict], markers: bool = False) -> str:
 
 
 def duckdb_select(meta: list[dict]) -> str:
-    """c1..cN as the MOCCA column names"""
+    """Return `c1..cN` selected as MOCCA column names."""
     return ", ".join(f'c{i} AS "{col["name"]}"' for i, col in enumerate(meta, 1))
 
 
 def duckdb_system(meta: list[dict], skip: int) -> str:
-    """CREATE TABLE system: every row, named and typed"""
+    """Return SQL creating table `system` with every row named and typed."""
     return f"CREATE TABLE system AS SELECT {duckdb_select(meta)} FROM {duckdb_csv(skip, meta)}"
 
 
 def duckdb_snapshot(meta: list[dict], skip: int) -> str:
-    """CREATE VIEW snapshot: rows tagged with their marker's tsnap/nsnap/outputIdsnap"""
+    """Return SQL creating view `snapshot` tagged with marker columns."""
     return (
         "CREATE VIEW snapshot AS SELECT tsnap, nsnap, outputIdsnap, "
         f"{duckdb_select(meta)} FROM {duckdb_csv(skip, meta, markers=True)}"
@@ -776,7 +775,7 @@ def duckdb_snapshot(meta: list[dict], skip: int) -> str:
 
 
 def stream_into(path: Path, argv: list[str], sql: str, pipeline=DUCKDB_PIPELINE) -> int:
-    """feed `path` through `pipeline` into `argv -c sql`; returns its exit code"""
+    """Stream `path` through `pipeline` into `argv -c sql`; return the exit code."""
     procs = []
     with open(path, "rb") as source:
         stdin = source
@@ -796,7 +795,7 @@ def stream_into(path: Path, argv: list[str], sql: str, pipeline=DUCKDB_PIPELINE)
 
 
 def run_sql(sql: str) -> int:
-    """--sql SQL: query system.dat/snapshot.dat of the current directory"""
+    """Query `system.dat` and/or `snapshot.dat` in the current directory with DuckDB."""
     if not sql.strip():
         raise MoccaError("--sql needs a SQL query")
     if shutil.which("duckdb") is None:
@@ -819,7 +818,10 @@ def run_sql(sql: str) -> int:
         if snapshot.is_file() and re.search(r"\bsnapshot\b", sql, re.IGNORECASE):
             meta, skip = read_mocca_header(snapshot)
             snapshot_sql = duckdb_snapshot(meta, skip)
-            snapshot_pipeline = (*DUCKDB_PIPELINE, ["awk", "-v", f"H={skip}", SNAPSHOT_TAGGER])
+            snapshot_pipeline = (
+                *DUCKDB_PIPELINE,
+                ["awk", "-v", f"H={skip}", SNAPSHOT_TAGGER],
+            )
 
         if snapshot_sql is None:  # system.dat only: one process, one stream
             return stream_into(system, duck, ";\n".join([*setup, sql]))
@@ -830,11 +832,10 @@ def run_sql(sql: str) -> int:
 
 
 def prepare_inputs(path: Path, ref_dir, get_src):
-    """Put mocca.ini and mocca.slurm (and *_nbody.dat from `ref_dir`) in the simulation dir
+    """Copy simulation inputs into `path`.
 
-    - `ref_dir` given: its files always overwrite the ones in `path`
-    - otherwise: only missing files are copied, from MOCCA's src/ defaults
-      (mocca-default-2pop.ini is copied as mocca.ini); existing files are never touched
+    With `ref_dir`, overwrite from it (including `*_nbody.dat`); otherwise create
+    only missing default files from `get_src()`.
     """
     if ref_dir is not None:
         ref_dir = fix_path(ref_dir)
@@ -873,15 +874,7 @@ def moccarun(
     clean=None,
     sbatch_args=(),
 ):
-    """Prepare a simulation directory and, only if `run_sim`, start it.
-
-    Preparation: mocca.ini and mocca.slurm (see prepare_inputs), `clean` (only what
-    is left after the copy), the mocca binary (from `mocca_binary` or MOCCA's src/;
-    skipped with `keep_mocca_binary`), then updates of mocca.ini (`moccaini`,
-    `partition`) and mocca.slurm (`job_name`, `mail_user`, `sbatch_args`).
-    Nothing is submitted to SLURM or executed unless `run_sim` is set; with
-    `local_run` MOCCA is executed directly instead of being submitted to sbatch.
-    """
+    """Prepare `path`, then submit to sbatch or run locally if `run_sim` is set."""
     path = fix_path(path)
 
     if not path.is_dir():
@@ -901,9 +894,13 @@ def moccarun(
 
     if keep_mocca_binary:
         if (path / "mocca").is_file():
-            logger.info(f"keeping existing binary {path / 'mocca'} (--keep-mocca-binary)")
+            logger.info(
+                f"keeping existing binary {path / 'mocca'} (--keep-mocca-binary)"
+            )
         else:
-            logger.warning(f"--keep-mocca-binary given but there is no {path / 'mocca'}")
+            logger.warning(
+                f"--keep-mocca-binary given but there is no {path / 'mocca'}"
+            )
     else:
         binary = resolve_mocca_binary(mocca_binary or get_src() / "mocca")
         logger.info(f"copying binary {binary} -> {path / 'mocca'}")
@@ -926,7 +923,9 @@ def moccarun(
     )
 
     if not run_sim:
-        logger.info(f"prepared {path}; not started (use --run or --run-no-slurm to execute)")
+        logger.info(
+            f"prepared {path}; not started (use --run or --run-no-slurm to execute)"
+        )
         return
 
     if not (path / "mocca").is_file():
@@ -934,12 +933,14 @@ def moccarun(
 
     if local_run:
         argv, _ = mocca_command(escape_bin_restart)
-        out = "zzz-escape-bin-restart" if escape_bin_restart else "zzz"
+        out = mocca_output(escape_bin_restart)
         logger.info(f"running {' '.join(argv)} locally in {path} (output: {out})")
         with open(path / out, "w") as f:
             p = run(argv, cwd=path, stdout=f, capture_output=False)
         if p.returncode != 0:
-            raise MoccaError(f"{' '.join(argv)} failed in {path}: exit code {p.returncode}")
+            raise MoccaError(
+                f"{' '.join(argv)} failed in {path}: exit code {p.returncode}"
+            )
         logger.info(f"{path.name}: local run finished")
     else:
         cmd = ["sbatch", *(["--wait"] if wait else []), "mocca.slurm"]
@@ -951,27 +952,19 @@ def moccarun(
 
 
 def make_mocca(src, opts=None) -> None:
-    """Compiles MOCCA code
+    """Compile MOCCA in `src`; `opts` may include `clean` and one size.
 
-    Applies changes to internal params if needed and verifies a fresh binary
-    was produced.
-
-    Raises:
-        MoccaError: if compilation fails or no fresh binary was produced
-
-    Args:
-        src (Path | str): path to MOCCA's src/
-        opts (List[str]): options for compilation
-            clean - do cleaning before compilation (forces a fresh binary)
-            small | large - changes params.h to account for small or large memory usage (use only one!)
+    With `clean`, verify the binary was rebuilt.
     """
     opts = set(filter(None, opts or []))
     if unknown := opts - MOCCA_MAKE_OPTS:
-        raise MoccaError(f"Unknown options: {unknown=}")
+        raise MoccaError(f"Unknown options: {sorted(unknown)}")
+    if len(sizes := opts & MOCCA_SIZES) > 1:
+        raise MoccaError("--make: choose at most one size from small, large")
 
     src = fix_path(src)
 
-    if size := next(iter(opts & MOCCA_SIZES), None):
+    if size := next(iter(sizes), None):
         nmax, nbmax3, nsupzo = PARAMS_H_SIZES[size]
         params = src / "MOCCA/params.h"
         text = params.read_text()
@@ -980,7 +973,9 @@ def make_mocca(src, opts=None) -> None:
             if n == 0:
                 logger.warning(f"{params}: {key} not found, not changed")
         params.write_text(text)
-        logger.info(f"{params}: NMAX={nmax}, NBMAX3={nbmax3}, NSUPZO={nsupzo} ('{size}')")
+        logger.info(
+            f"{params}: NMAX={nmax}, NBMAX3={nbmax3}, NSUPZO={nsupzo} ('{size}')"
+        )
 
     mocca_bin = src / "mocca"
     existed_before = mocca_bin.is_file()
@@ -990,17 +985,25 @@ def make_mocca(src, opts=None) -> None:
         logger.info(f"running 'make {target}' in {src}")
         p = run(["make", target], cwd=src, capture_output=False)
         if p.returncode != 0:
-            raise MoccaError(f"compilation failed: 'make {target}' exit code {p.returncode}")
+            raise MoccaError(
+                f"compilation failed: 'make {target}' exit code {p.returncode}"
+            )
     if not mocca_bin.is_file():
         raise MoccaError(f"mocca binary not created: {mocca_bin}")
-    if "clean" in opts and existed_before and mocca_bin.stat().st_mtime <= bin_mtime_before:
+    if (
+        "clean" in opts
+        and existed_before
+        and mocca_bin.stat().st_mtime <= bin_mtime_before
+    ):
         raise MoccaError(f"mocca binary not rebuilt after 'make clean': {mocca_bin}")
     logger.info(f"compiled {mocca_bin}")
 
 
 def grep_mocca(src, pattern) -> None:
-    """grep -n `pattern` in MOCCA's Fortran sources and headers"""
+    """Search MOCCA's Fortran sources and headers for `pattern`."""
     files = sorted(str(f) for f in src.rglob("*") if f.suffix in SOURCE_SUFFIXES)
+    if not files:
+        raise MoccaError(f"no Fortran source files found in {src}")
     logger.info(f"grep '{pattern}' in {len(files)} files under {src}")
     p = run(["grep", "-nH", "-e", pattern, *files])
     if p.returncode == 0:
@@ -1012,137 +1015,120 @@ def grep_mocca(src, pattern) -> None:
 
 
 def make_opts(s):
-    """Validate comma-separated --make options against MOCCA_MAKE_OPTS."""
-    if unknown := set(s.split(",")) - MOCCA_MAKE_OPTS - {""}:
+    """Validate comma-separated --make options."""
+    opts = set(s.split(",")) - {""}
+    if unknown := opts - MOCCA_MAKE_OPTS:
         raise ArgumentTypeError(f"unknown --make option(s): {sorted(unknown)}")
+    if len(opts & MOCCA_SIZES) > 1:
+        raise ArgumentTypeError("--make: choose at most one size from small, large")
     return s
 
 
 def parse_args(args=None):
-    # Create the argument parser
+    """Parse command-line arguments."""
     parser = ArgumentParser(
-        description=f"""MOCCA simulation runner - prepare, compile and run MOCCA simulations on SLURM clusters.
-
-Without --run/--submit nothing is submitted or executed: simulation directories are only prepared.
-
-VERSION: {__VERSION__}
-"""
+        description="MOCCA simulation runner for SLURM clusters. Without --run/--submit, "
+        "simulations are only prepared; --run-no-slurm executes MOCCA locally."
     )
 
-    # PATH
     parser.add_argument(
         "paths",
         type=Path,
         default=[],
         nargs="*",
-        help="simulation directories (created if missing; default: the current one)",
+        help="simulation directories (created if missing; default: current one)",
+    )
+    parser.add_argument(
+        "--grep",
+        type=str,
+        default=None,
+        help="search MOCCA source files for PATTERN (uses --mocca-src or a MOCCA checkout)",
     )
 
-    parser.add_argument(
-        "--grep", type=str, default=None, help="performs grep on MOCCA code files"
-    )
-
-    # MOCCA CODE AND INPUT FILES
-    parser.add_argument(
+    mocca = parser.add_argument_group("MOCCA source and build")
+    mocca.add_argument(
         "--mocca-src",
         type=Path,
         default=None,
-        help="MOCCA's src/ directory (default: <git-root>/mocca/src, else <git-root>/src); "
-        "used for compilation, default input files and the mocca binary",
+        help="MOCCA's src/ directory (default: <git-root>/mocca/src, else <git-root>/src)",
     )
-    parser.add_argument(
+    mocca.add_argument(
         "--make",
         type=make_opts,
         nargs="?",
         default=None,
         const="",
-        help="compile MOCCA in its src/ before preparing (comma-separated: clean,small,large); at most one path",
+        help="compile MOCCA before preparing (comma-separated: clean,small,large; "
+        "at most one path and one size)",
     )
-    parser.add_argument(
+    mocca.add_argument(
+        "--mocca-binary",
+        type=Path,
+        default=None,
+        help="copy this binary instead of <mocca-src>/mocca",
+    )
+    mocca.add_argument(
+        "-k",
+        "--keep-mocca-binary",
+        action="store_true",
+        help="do not copy the binary; keep the existing one in the simulation directory",
+    )
+
+    prep = parser.add_argument_group("simulation preparation")
+    prep.add_argument(
         "--from",
         type=Path,
         default=None,
         dest="ref_dir",
-        help="directory with reference mocca.ini, mocca.slurm and *_nbody.dat; "
-        "they always overwrite the files in the simulation directory "
-        "(by default only missing mocca.ini and mocca.slurm are created, "
-        "from MOCCA's mocca-default-2pop.ini and mocca.slurm). "
-        "The mocca binary is never copied from here",
+        help="reference directory whose mocca.ini, mocca.slurm and *_nbody.dat "
+        "always overwrite simulation files (never copies the binary)",
     )
-    parser.add_argument(
-        "--mocca-binary",
-        type=Path,
-        default=None,
-        help="copy this mocca binary (or the `mocca` in this directory) instead of <mocca-src>/mocca",
-    )
-    parser.add_argument(
-        "-k",
-        "--keep-mocca-binary",
-        action="store_true",
-        help="do not copy the mocca binary into the simulation directory "
-        "(keep the one already there). Config files are not affected: "
-        "existing ones are never overwritten unless --from is given",
-    )
-
-    # MOCCAINIT
-    parser.add_argument(
+    prep.add_argument(
         "--moccaini",
         type=moccaini_arg,
         default=None,
-        help="changes in mocca.ini: JSON object, @file.json|.jsonc or key=value;... "
-        "(applied to the copied/--from file, before --grid values)",
+        help="mocca.ini changes: JSON object, @FILE (JSON/JSONC), or key=value;... "
+        "(applied before --grid)",
     )
-
-    # GRID
-    parser.add_argument(
+    prep.add_argument(
         "--grid",
         type=str,
         default=None,
-        help="JSON string (or file) defining the simulation's grid (exactly one path)",
+        help="JSON object string or file defining a parameter grid (exactly one path)",
+    )
+    prep.add_argument(
+        "--clean",
+        nargs="?",
+        const="outputs",
+        default=None,
+        choices=CLEAN_MODES,
+        help="clean simulation files: outputs (default) keeps mocca and *_nbody.dat "
+        "plus mocca.ini/mocca.slurm; all keeps only mocca.ini/mocca.slurm",
     )
 
-    # SLURM
-    parser.add_argument(
+    slurm = parser.add_argument_group("SLURM execution")
+    slurm.add_argument(
         "--user-email",
         type=str,
         default=None,
-        help="user email for slurm notification (auto-detected from git config if not provided)",
+        help="email for SLURM notifications (default: MOCCARUN_EMAIL, git config "
+        "user.email, then EMAIL; required with --submit)",
     )
-    parser.add_argument(
+    slurm.add_argument(
         "-p",
         "--partition",
         type=str,
         choices=list(PARTITIONS),
         default=None,
-        help="slurm partition name (default: not change)",
+        help="SLURM partition; sets its time, memory and runmaxcpu limit (default: keep)",
     )
-
-    # QUEUE / COMPUTE NODE
-    parser.add_argument(
-        "--squeue",
-        action="store_true",
-        help="list the current user's jobs on the queue (wide job-name column); "
-        "with simulation options, listed last, after they are done",
-    )
-    parser.add_argument(
-        "--srun",
-        nargs=REMAINDER,
-        default=None,
-        metavar="ARG",
-        help=f"interactive shell on a compute node: {' '.join(srun_command('NAME'))}; "
-        "NAME is the current directory (or the given path), override with -J; "
-        "arguments after --srun are passed to srun (-w NODE, --mem-per-cpu=16GB, ...); "
-        "cannot be combined with other options",
-    )
-
-    # EXECUTION
-    parser.add_argument(
+    slurm.add_argument(
         "--run-no-slurm",
         action="store_true",
-        help="run MOCCA locally in the simulation directory (./mocca > zzz); "
-        "no sbatch submission and no email needed; cannot be combined with --submit",
+        help="run MOCCA locally instead of sbatch (output zzz, or "
+        "zzz-escape-bin-restart with --escape-bin-restart; no email needed)",
     )
-    parser.add_argument(
+    slurm.add_argument(
         "-r",
         "--submit",
         "--run",
@@ -1151,65 +1137,74 @@ VERSION: {__VERSION__}
         nargs=REMAINDER,
         default=None,
         metavar="SBATCH_ARG",
-        help="submit the simulation(s); must be the last option: every following "
-        "argument is an sbatch option that replaces the matching #SBATCH line in "
-        "mocca.slurm (e.g. --run -J myjob -p short). Without it only prepare files",
+        help="submit simulation(s); must be last: following arguments are sbatch "
+        "options replacing matching #SBATCH lines (e.g. --run -J myjob); without "
+        "it only prepare files",
     )
-    parser.add_argument(
+    slurm.add_argument(
         "--escape-bin-restart",
         action="store_true",
-        help="calculate escapers evolution on a calculated simulation",
+        help="run MOCCA with --escape-bin-restart (output zzz-escape-bin-restart)",
     )
-    parser.add_argument(
+    slurm.add_argument(
         "--wait",
         action="store_true",
-        help="wait for simulation to finish (e.g. when used in a pipe)",
+        help="pass --wait to sbatch (wait for submitted jobs to finish)",
     )
 
-    parser.add_argument(
-        "--clean",
-        nargs="?",
-        const="outputs",
+    queue = parser.add_argument_group("queue and compute nodes")
+    queue.add_argument(
+        "--squeue",
+        nargs=REMAINDER,
         default=None,
-        choices=CLEAN_MODES,
-        help="Clean simulation files. 'outputs' (default): keep mocca, mocca.ini, mocca.slurm, binary_nbody.dat, single_nbody.dat; 'all': keep only mocca.ini, mocca.slurm",
+        metavar="ARG",
+        help="list your SLURM jobs (standalone; must be last); following arguments "
+        "are passed to squeue",
+    )
+    queue.add_argument(
+        "--srun",
+        nargs=REMAINDER,
+        default=None,
+        metavar="ARG",
+        help="interactive shell on a compute node (srun -N 1 -J NAME --mem-per-cpu=8GB "
+        "-p bigmem --pty bash); NAME is the directory name or path; following "
+        "arguments are passed to srun; cannot be combined with other options",
     )
 
-    # STANDALONE TOOLS (each runs alone, in the current directory; only --squeue may be added)
-    parser.add_argument(
+    standalone = parser.add_argument_group("standalone tools (current directory only)")
+    standalone.add_argument(
         "--gitlog",
         nargs="?",
         const=20,
         type=int,
         default=None,
         metavar="N",
-        help="fetch all remotes and show the last N commits from all of them as a graph "
-        "(default 20)",
+        help="fetch all remotes and graph the last N commits from all of them (default 20)",
     )
-    parser.add_argument(
+    standalone.add_argument(
         "--jupyterlab",
         action="store_true",
         help="start Jupyter Lab (installs it and its extensions with uv if missing)",
     )
-    parser.add_argument(
+    standalone.add_argument(
         "--nodetunnel",
         nargs=REMAINDER,
         default=None,
         metavar="ARG",
-        help="ssh tunnel to a cluster node: [LOCAL_PORT:]NODE:NODE_PORT [ssh options...]; "
-        "jump host from NODETUNNEL_JUMP (default chuck); must be last",
+        help="ssh tunnel [LOCAL_PORT:]NODE:NODE_PORT [ssh options...]; jump host "
+        "from NODETUNNEL_JUMP (default chuck); must be last",
     )
-    parser.add_argument(
+    standalone.add_argument(
         "--nvr",
         nargs="?",
         const="6666",
         type=str,
         default=None,
         metavar="[HOST:][PORT]",
-        help="open nvim in neovide (--server HOST:PORT); no colon means PORT "
-        "(default localhost:6666)",
+        help="open nvim in neovide (--server HOST:PORT; default localhost:6666); "
+        "no colon means PORT",
     )
-    parser.add_argument(
+    standalone.add_argument(
         "--sql",
         type=str,
         default=None,
@@ -1218,27 +1213,21 @@ VERSION: {__VERSION__}
         "(views: system, snapshot with tsnap, nsnap, outputIdsnap)",
     )
 
-    # MISC
-    parser.add_argument("--version", action="store_true", help="show version and exit")
-    parser.add_argument(
+    misc = parser.add_argument_group("misc")
+    misc.add_argument("--version", action="store_true", help="show version and exit")
+    misc.add_argument(
         "--logLevel",
         action="store",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        help="set logging level (default INFO)",
+        help="logging level (default INFO)",
         default="INFO",
     )
 
-    args = parser.parse_args(args)
-    return args
+    return parser.parse_args(args)
 
 
 def parse_sbatch_args(tokens):
-    """Parse --submit arguments into (key, value, separator) updates.
-
-    A value may be attached with '=' or be the next argument. A token starting
-    with '-' starts a new option, so values that start with '-' need '='.
-    `value` is None for a bare flag.
-    """
+    """Parse --submit arguments into (key, value, separator) updates."""
     updates = []
     i = 0
     while i < len(tokens):
@@ -1258,42 +1247,40 @@ def parse_sbatch_args(tokens):
                 raise MoccaError("newline in --submit value")
             updates.append((key, value, "="))
             i += 1
-            continue
-
-        key = token
-        if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+        elif i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
             value = tokens[i + 1]
             if "\n" in value:
                 raise MoccaError("newline in --submit value")
-            updates.append((key, value, " "))
+            updates.append((token, value, " "))
             i += 2
         else:
-            updates.append((key, None, ""))
+            updates.append((token, None, ""))
             i += 1
     return updates
 
 
 def validate_submit_args(args):
-    """Validate and parse --submit; returns the parsed sbatch updates."""
+    """Validate and parse --submit arguments; return sbatch updates."""
     if args.submit is None:
         return []
-
     updates = parse_sbatch_args(args.submit)
     if args.run_no_slurm:
         raise MoccaError("--submit cannot be combined with --run-no-slurm")
     if args.grep is not None:
         raise MoccaError("--submit cannot be combined with --grep")
     for key, _, _ in updates:
-        if key in ("--srun", "--run-no-slurm"):
+        if key in {"--srun", "--run-no-slurm", "--grep"}:
             raise MoccaError(f"{key} cannot be combined with --submit")
-        if key == "--grep":
-            raise MoccaError("--grep cannot be combined with --submit")
-    # Other mrun options in the tail fail naturally: they have no #SBATCH line.
     return updates
 
 
+def _grid_token(value) -> str:
+    """Turn a grid key or value into a path-safe token."""
+    return re.sub(r"[/\\\s]+", "_", str(value))
+
+
 def grid_targets(base: str | Path, grid_arg: str):
-    """(path, mocca.ini changes) for every point of the grid, JSON string or file."""
+    """Yield (path, mocca.ini changes) for every grid point."""
     grid_file = Path(grid_arg)
     try:
         grid = json.loads(grid_file.read_text() if grid_file.is_file() else grid_arg)
@@ -1302,7 +1289,6 @@ def grid_targets(base: str | Path, grid_arg: str):
     if not isinstance(grid, dict):
         raise MoccaError("--grid must be a JSON object of parameter -> value(s)")
 
-    # A scalar or a string is a single value, not a sequence to iterate over.
     values = {}
     for key, val in grid.items():
         if isinstance(val, (list, tuple)):
@@ -1315,119 +1301,93 @@ def grid_targets(base: str | Path, grid_arg: str):
     for vals in product(*values.values()):
         changes = dict(zip(values.keys(), vals))
         name = "_".join(
-            f"{re.sub(r'[/\\\s]+', '_', str(k))}={re.sub(r'[/\\\s]+', '_', str(v))}"
-            for k, v in changes.items()
+            f"{_grid_token(k)}={_grid_token(v)}" for k, v in changes.items()
         )
         yield Path(base) / name, changes
 
 
 def paths_of(args) -> list[Path]:
-    """simulation directories: the positional paths, or the current one if none was given"""
+    """Return the positional paths, or the current directory if none were given."""
     return args.paths or [Path(".")]
 
 
-def other_options(args, allowed: set[str]) -> list[str]:
-    """--option names of given options outside `allowed`, sorted (bare flags count).
+def _given(value) -> bool:
+    """Return whether an argparse value was supplied."""
+    return value is not None and value is not False
 
-    Derived straight from the parsed arguments, so option groups need no registry.
-    """
+
+def other_options(args, allowed: set[str]) -> list[str]:
+    """Return sorted option names given outside `allowed`."""
     return sorted(
         "--" + OPTION_NAMES.get(k, k.replace("_", "-"))
         for k, v in vars(args).items()
-        if k not in allowed and v not in (None, False)
-    )
-
-
-BASE_ALLOWED = {"paths", "version", "logLevel"}
-
-
-def work_requested(args) -> bool:
-    """True if a simulation has to be prepared or run, so that --squeue comes after it"""
-    return (
-        bool(args.paths)
-        or any(getattr(args, d) is not None for d in ("make", "clean", "grid"))
-        or args.submit is not None
-        or args.run_no_slurm
+        if k not in allowed and _given(v)
     )
 
 
 def prepare_requested(args) -> bool:
-    """True if any option requiring the simulation dir to be prepared was given.
-
-    --make alone (and --mocca-src, which only locates MOCCA) just compiles.
-    """
-    return bool(other_options(args, BASE_ALLOWED | {"make", "mocca_src", "squeue"}))
+    """Return True if an option requiring simulation preparation was given."""
+    return bool(other_options(args, BASE_ALLOWED | {"make", "mocca_src"}))
 
 
 def execute_srun(args) -> int:
-    """--srun: an interactive shell, alone or with a single path naming the job"""
+    """Run --srun as an interactive shell, alone or with one job path."""
     if len(args.paths) > 1:
         raise MoccaError(f"--srun takes at most one path, given {len(args.paths)}")
     if others := other_options(args, BASE_ALLOWED | {"srun"}):
         raise MoccaError(f"--srun cannot be combined with {', '.join(others)}")
     extra = args.srun or []
     if extra and not extra[0].startswith("-"):
-        raise MoccaError(f"--srun: not an srun argument: {extra[0]} (paths go before --srun)")
-    if any(arg.split("=", 1)[0] in {"--submit", "--run", "--sbatch"} for arg in extra):
+        raise MoccaError(
+            f"--srun: not an srun argument: {extra[0]} (paths go before --srun)"
+        )
+    keys = {arg.split("=", 1)[0] for arg in extra}
+    if keys & {"--submit", "--run", "--sbatch"}:
         raise MoccaError("--srun cannot be combined with --submit")
+    if "--squeue" in keys:
+        raise MoccaError("--srun cannot be combined with --squeue")
     job_name = args.paths[0].name if args.paths else None
     srun(job_name=job_name, extra=extra)
     return 0  # not reached: srun replaces this process
 
 
-STANDALONE_MODES = ("gitlog", "jupyterlab", "nodetunnel", "nvr", "sql")
-
-
 def execute_standalone(args) -> int | None:
-    """Run a standalone tool mode, if one was given; --squeue may be added to it"""
-    mode = next((m for m in STANDALONE_MODES if getattr(args, m) not in (None, False)), None)
+    """Run an exclusive standalone tool, if requested."""
+    mode = next((m for m in STANDALONE_MODES if _given(getattr(args, m))), None)
     if mode is None:
         return None
     option = "--" + OPTION_NAMES.get(mode, mode.replace("_", "-"))
     if args.paths:
         raise MoccaError(f"{option} runs in the current directory and takes no paths")
-    if others := other_options(args, BASE_ALLOWED | {mode, "squeue"}):
+    if others := other_options(args, BASE_ALLOWED | {mode}):
         raise MoccaError(f"{option} cannot be combined with {', '.join(others)}")
     rc = {
         "gitlog": lambda: gitlog(args.gitlog),
         "jupyterlab": jupyterlab,
         "nodetunnel": lambda: nodetunnel(args.nodetunnel),
         "nvr": lambda: nvr(args.nvr),
+        "squeue": lambda: squeue(extra=args.squeue or []),
         "sql": lambda: run_sql(args.sql),
     }[mode]()
-    if args.squeue:
-        squeue()
-    return rc
+    return 0 if rc is None else rc
 
 
 def execute(args) -> int:
-    """Run the requested actions: --srun alone, or simulations and finally --squeue"""
+    """Run --srun, --grep, or the simulation workflow."""
     if args.srun is not None:
         return execute_srun(args)
 
     submit_updates = validate_submit_args(args)
     paths = paths_of(args)
-
     if args.grep is not None:
         grep_mocca(resolve_mocca_src(args.mocca_src, paths[0]), args.grep)
-        rc = 0
-    elif args.squeue and not work_requested(args):
-        rc = 0  # nothing to prepare: the queue listing is all that was asked for
-        if ignored := other_options(args, BASE_ALLOWED | {"squeue"}):
-            logger.warning(f"--squeue only: ignoring {', '.join(ignored)}")
-    else:
-        rc = execute_simulations(args, submit_updates)
-
-    if args.squeue:
-        squeue()
-    return rc
+        return 0
+    return execute_simulations(args, submit_updates)
 
 
-def execute_simulations(args, submit_updates=None) -> int:
-    """Prepare (and, with --submit, start) every simulation; returns 0 if all succeeded"""
+def execute_simulations(args, submit_updates) -> int:
+    """Prepare (and, with --submit, start) every simulation; return 0 if all succeeded."""
     paths = paths_of(args)
-    if submit_updates is None:
-        submit_updates = parse_sbatch_args(args.submit or [])
 
     if args.make is not None and len(paths) > 1:
         raise MoccaError(f"--make needs at most one path, given {len(paths)}")
@@ -1488,9 +1448,7 @@ def execute_simulations(args, submit_updates=None) -> int:
                     try:
                         value = value.format(f=fix_path(path).name, d=i)
                     except (KeyError, IndexError, ValueError):
-                        raise MoccaError(
-                            f"bad --submit job name template: {value}"
-                        )
+                        raise MoccaError(f"bad --submit job name template: {value}")
                 sbatch_args.append((key, value, sep))
             moccarun(
                 path,
@@ -1527,15 +1485,18 @@ def execute_simulations(args, submit_updates=None) -> int:
 
 
 def setup_logging(level="INFO"):
-    """Log to stderr: `LEVEL message`; DEBUG adds time and code location"""
+    """Log to stderr: `LEVEL message`; DEBUG adds time and code location."""
     fmt = "<level>{level: <7}</level> {message}"
     if level == "DEBUG":
-        fmt = "<green>{time:HH:mm:ss}</green> " + fmt + " <dim>({function}:{line})</dim>"
+        fmt = (
+            "<green>{time:HH:mm:ss}</green> " + fmt + " <dim>({function}:{line})</dim>"
+        )
     logger.remove()
     logger.add(sys.stderr, level=level, format=fmt)
 
 
 def main(argv=None) -> int:
+    """Run the CLI and return the process exit code."""
     args = parse_args(argv)
     setup_logging(args.logLevel)
 
